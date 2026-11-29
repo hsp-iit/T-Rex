@@ -503,6 +503,7 @@ class OnlineRiskExtractor:
         self.pending, self.rows, self.seen = [], [], set()
         self.segment, self.last, self.last_tick, self._order = 0, None, None, 0
         self.late_discarded = self.duplicates = 0
+        self.pruned = 0
 
     def ingest(self, samples: Iterable[dict]):
         """samples: dicts with read_ns, available_ns, force[5,3], joints[12], sequence,
@@ -541,6 +542,7 @@ class OnlineRiskExtractor:
         left = tick - self.keep_ns
         while len(self.rows) > self.min_keep and self.rows[1]['read_ns'] <= left:
             self.rows.pop(0)
+            self.pruned += 1
         if self.rows:
             oldest = self.rows[0]['read_ns']
             self.seen = {k for k in self.seen if k[0] >= oldest}
@@ -553,13 +555,30 @@ class OnlineRiskExtractor:
                 'available_ns': np.asarray([r['available_ns'] for r in self.rows], np.int64),
                 'segment': np.asarray([r['segment'] for r in self.rows], np.int64)}
 
-    def at(self, tick_ns):
+    def advance(self, tick_ns):
+        """Accept every pending sample available by tick_ns and return the buffer as a
+        track. Pure functions on that track (risk_features, history_at) stay causal for
+        ANY tick <= tick_ns still covered by the buffer, because they only use samples
+        with available_ns <= their own tick: the server evaluates r_S at an earlier
+        slow tick S this way, after fast ticks at later F were already served."""
         tick_ns = int(tick_ns)
         if self.last_tick is not None and tick_ns < self.last_tick:
             raise ValueError('physical ticks must be nondecreasing')
         self.last_tick = tick_ns
         self._advance(tick_ns)
-        tr = self.track()
+        return self.track()
+
+    def covers(self, tick_ns, need_ms):
+        """True when the buffer still holds the samples a feature at tick_ns looking
+        need_ms back can use: its oldest kept sample is at or before tick_ns - need_ms
+        (or nothing was pruned yet, so the buffer is the whole stream)."""
+        if not self.rows:
+            return False
+        return self.pruned == 0 or self.rows[0]['read_ns'] <= int(tick_ns) - int(round(need_ms * 1e6))
+
+    def at(self, tick_ns):
+        tr = self.advance(tick_ns)
+        tick_ns = int(tick_ns)
         feats = risk_features(tr, np.array([tick_ns]), self.stats, self.cfg)
         rec = features_at(feats, 0)
         hist, hvalid, n_real, age = history_at(tr, tick_ns, self.vq_window, self.cfg.stale_ns) if len(tr['read_ns']) \

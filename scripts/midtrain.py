@@ -1594,6 +1594,7 @@ def save_checkpoint(model, processor, accelerator, args, epoch, global_step, sta
                 "resume_checkpoint": getattr(args, "resume_checkpoint", ""),
                 "resume_load_report": getattr(args, "resume_load_report", None),
                 "model_path": args.model_path,
+                "image_size": list(args.image_size) if getattr(args, "image_size", None) else None,
                 "action_dim": args.action_dim,
                 "action_chunk": args.action_chunk,
                 "use_robot_state": args.use_robot_state,
