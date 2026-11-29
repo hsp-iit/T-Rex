@@ -18,6 +18,16 @@ OUT   new directory: BASE + the ADD recordings. Documented in docs/TOUCH_MODULES
 - The old recordings of the task stay in OUT; choose per run with --taptic_exclude_sources <old source_repo>.
 - meta/derived_from.json records the parent identity, the unchanged parent episodes, the added source and the
   verification results; the data loader accepts the parent's VQ-VAE only through this file.
+- BASE may itself be a derived dataset (26 Nov: v1u30 + re-collected insert game): parent_identity and
+  unchanged_episodes then keep naming the ORIGINAL export (root of the chain), earlier appends go to
+  appended_before and the replace selection accumulates (chain_provenance()).
+- --source-label: the name the added episodes carry as source_repo (default --source-repo); it must be new in BASE.
+  Needed when recordings are re-collected into a repo with the old name (TAPTIC/insert_game_object_cylinder).
+- --new-task (28 Nov, post-train on TAPTIC/insert_coin_piggybank): the task is not in BASE. Caption = --caption, else
+  the recording's single instruction (ADD meta/tasks.parquet), added to meta/tasks.parquet with the next task_index;
+  motor primitive / object / target from --motor-primitive / --object / --target. Without the flag, an unknown task
+  is refused as before. A new task has no old recordings: select it alone with --taptic_exclude_sources <every other
+  source> (listed in meta/derived_from.json, select.only_this_task).
 """
 import argparse
 import datetime
@@ -75,13 +85,57 @@ def column_array(df, key):
     return np.stack(df[key].to_numpy()) if isinstance(v, (np.ndarray, list)) else df[key].to_numpy()
 
 
+def chain_provenance(base_derived, base_identity, n_base, old_task_sources):
+    """Provenance fields of the new dataset when BASE may itself be a derived dataset (26 Nov: v1u30 + insert game).
+
+    `parent_identity` / `unchanged_episodes` always name the ORIGINAL export at the root of the chain and its episodes
+    that are still byte-identical here: the data loader accepts the touch encoder and the risk statistics (fitted on
+    that export) only through these two fields. Appending never changes BASE rows, so the root's unchanged episodes
+    stay unchanged. Earlier appends are kept in `appended_before`; the replace selection adds this task's old
+    sources to BASE's own replace selection.
+    Returns (parent_identity, unchanged_episodes, appended_before, replace_selection, keep_selection)."""
+    old = sorted(set(map(str, old_task_sources)))
+    if not base_derived:
+        return base_identity, list(range(n_base)), [], old, []
+    base_sel = list(base_derived.get('select', {}).get('replace_old_recordings', {}).get('--taptic_exclude_sources', []))
+    before = [base_derived['appended']] + list(base_derived.get('appended_before', []))
+    return (base_derived['parent_identity'], list(base_derived['unchanged_episodes']), before,
+            sorted(set(base_sel) | set(old)), sorted(set(base_sel)))
+
+
+def new_task_entry(base_tasks, add_tasks, caption=''):
+    """Caption and task_index of a task that is not in BASE: caption = `caption`, else the single instruction of the
+    recording (index of ADD meta/tasks.parquet); next task_index unless BASE already lists that caption.
+    Returns (caption, task_index, tasks table for OUT)."""
+    if not caption:
+        names = [str(x) for x in add_tasks.index]
+        if len(names) != 1:
+            raise SystemExit(f'recording lists {len(names)} instructions {names[:3]}; pass --caption')
+        caption = names[0]
+    if caption in base_tasks.index:
+        return caption, int(base_tasks.loc[caption, 'task_index']), base_tasks
+    tidx = int(base_tasks['task_index'].max()) + 1
+    row = pd.DataFrame({'task_index': [tidx]}, index=pd.Index([caption], name=base_tasks.index.name))
+    return caption, tidx, pd.concat([base_tasks, row.astype(base_tasks.dtypes.to_dict())])
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--base', required=True)
     p.add_argument('--add', required=True)
     p.add_argument('--out', required=True)
-    p.add_argument('--task', required=True, help='source_task of the added recordings (must exist in BASE)')
+    p.add_argument('--task', required=True, help='source_task of the added recordings (must exist in BASE unless '
+                                                '--new-task)')
+    p.add_argument('--new-task', action='store_true', help='the task is new: see the module docstring')
+    p.add_argument('--caption', default='', help='--new-task: language instruction (default: the recording\'s own)')
+    p.add_argument('--motor-primitive', default='', help='--new-task: episode metadata')
+    p.add_argument('--object', default='', help='--new-task: episode metadata')
+    p.add_argument('--target', default='', help='--new-task: episode metadata')
     p.add_argument('--source-repo', required=True)
+    p.add_argument('--source-label', default='',
+                   help="name stored as the added episodes' source_repo and tactile_raw source key (default: "
+                        "--source-repo). Must differ from every source already in BASE, e.g. recordings re-collected "
+                        "into a repo with the old name (TAPTIC/insert_game_object_cylinder, 26 Nov)")
     p.add_argument('--source-revision', default='')
     p.add_argument('--note', default='')
     p.add_argument('--val-frac', type=float, default=0.1)
@@ -95,13 +149,26 @@ def main():
     n_base = len(eb)
     assert np.array_equal(eb.episode_index.to_numpy(), np.arange(n_base)), 'base episodes must be 0..n-1'
     tmpl = eb[eb.source_task == a.task]
-    if not len(tmpl):
-        raise SystemExit(f'task {a.task} not in base')
-    caption, prim, obj, target = (tmpl.iloc[0][k] for k in ('caption', 'motor_primitive', 'object', 'target'))
     tasks = pd.read_parquet(base / 'meta/tasks.parquet')
-    tidx = int(tasks.loc[caption, 'task_index'])
+    tasks_out = None
+    if a.new_task:
+        if len(tmpl):
+            raise SystemExit(f'task {a.task} is already in BASE: drop --new-task to append to it')
+        caption, tidx, tasks_out = new_task_entry(tasks, pd.read_parquet(add / 'meta/tasks.parquet'), a.caption)
+        prim, obj, target = (a.motor_primitive or None), (a.object or None), (a.target or None)
+    else:
+        if not len(tmpl):
+            raise SystemExit(f'task {a.task} not in base (pass --new-task for a new task)')
+        caption, prim, obj, target = (tmpl.iloc[0][k] for k in ('caption', 'motor_primitive', 'object', 'target'))
+        tidx = int(tasks.loc[caption, 'task_index'])
     info = json.loads((base / 'meta/info.json').read_text())
     tinfo = json.loads((base / 'tactile_raw/info.json').read_text())
+    label = a.source_label or a.source_repo
+    if label in set(eb.source_repo.astype(str)) or label in tinfo.get('sources', {}):
+        raise SystemExit(f'source {label!r} already in BASE: the old recordings could not be told apart (and their '
+                         'tactile_raw source entry would be overwritten); pass a distinct --source-label')
+    bdp = base / 'meta/derived_from.json'
+    base_derived = json.loads(bdp.read_text()) if bdp.exists() else None
     en, _ = read_episodes(add)
     k = len(en)
     assert np.array_equal(en.episode_index.to_numpy(), np.arange(k)), 'added episodes must be 0..k-1'
@@ -113,10 +180,15 @@ def main():
     for key in ('action', 'observation.state'):
         if ainfo['features'][key]['names'] != info['features'][key]['names']:
             raise SystemExit(f'{key} names differ from the base')
-    print(f'[append] base {n_base} episodes, adding {k} recordings of {a.task} from {a.source_repo}', flush=True)
+    print(f'[append] base {n_base} episodes, adding {k} recordings of {a.task} from {a.source_repo} as source {label!r}'
+          f'{" (BASE is derived: provenance keeps its root)" if base_derived else ""}', flush=True)
 
     shutil.copytree(base, out, ignore=shutil.ignore_patterns('.cache'))
     print('[append] base copied', flush=True)
+    if tasks_out is not None:
+        tasks_out.to_parquet(out / 'meta/tasks.parquet')
+        info['total_tasks'] = int(len(tasks_out))
+        print(f'[append] new task {a.task!r}: caption {caption!r}, task_index {tidx}', flush=True)
 
     # ---- frame rows
     base_schema = pq.read_schema(sorted((base / 'data').rglob('*.parquet'))[0]).remove_metadata()
@@ -163,7 +235,7 @@ def main():
                   'dataset_from_index': start, 'dataset_to_index': start + n,
                   'meta/episodes/chunk_index': 0, 'meta/episodes/file_index': 0,
                   'subtasks': [], 'caption': caption, 'motor_primitive': prim, 'object': obj, 'target': target,
-                  'object_needs_review': False, 'source_task': a.task, 'source_repo': a.source_repo,
+                  'object_needs_review': False, 'source_task': a.task, 'source_repo': label,
                   'source_episode_index': src_ep0 + e, 'source_local_episode': e, 'source_frame_start': 0,
                   'source_frame_end': n, 'object_in_recording': 0, 'tactile_raw': 'native',
                   'tactile_interpolated': False, 'suggested_split': 'val' if e in val else 'train'})
@@ -194,7 +266,7 @@ def main():
     info['total_frames'] = total0 + len(new)
     info['splits'] = {'train': f'0:{n_base + k}'}
     (out / 'meta/info.json').write_text(json.dumps(info, indent=4))
-    tinfo.setdefault('sources', {})[a.source_repo] = {
+    tinfo.setdefault('sources', {})[label] = {
         'episodes': [n_base, n_base + k], 'sample_rate_hz': atinfo.get('sample_rate_hz'), 'legacy_inline_10hz': False,
         'revision': a.source_revision, 'note': a.note, 'appended_by': 'scripts/taptic/append_recordings.py'}
     (out / 'tactile_raw/info.json').write_text(json.dumps(tinfo, indent=2))
@@ -210,7 +282,7 @@ def main():
         pid0 = int(pc.piece_id.max()) + 1
         add_p = pd.DataFrame([{'task': a.task, 'source_episode': src_ep0 + e, 'local_episode': e, 'tactile_raw': 'native',
                                'source_length': int(lengths.loc[n_base + e]), 'start': 0, 'end': int(lengths.loc[n_base + e]),
-                               'keep': True, 'cycle': 0, 'reason': f'appended from {a.source_repo}',
+                               'keep': True, 'cycle': 0, 'reason': f'appended from {a.source_repo} ({label})',
                                'length': int(lengths.loc[n_base + e]), 'piece_id': pid0 + e, 'primitive': prim}
                               for e in range(k)])
         pd.concat([pc, add_p], ignore_index=True).to_csv(ts / 'pieces.csv', index=False)
@@ -250,25 +322,33 @@ def main():
     ver = {'parent_rows_identical': bool(same_rows), 'parent_episode_meta_identical': bool(same_meta),
            'added_frames_and_clocks_ok': bool(clock_ok), 'added_anchor_chunks': int(anchors),
            'video_frames_decoded': dec, 'identity': osrc.identity}
-    derived = {'parent': {'path': str(base), 'identity': psrc.identity}, 'parent_identity': psrc.identity,
-               'unchanged_episodes': list(range(n_base)),
-               'appended': {'episodes': [n_base, n_base + k], 'source_repo': a.source_repo,
+    root_id, unchanged, before, replace_sel, keep_sel = chain_provenance(
+        base_derived, psrc.identity, n_base, tmpl.source_repo.astype(str))
+    derived = {'parent': {'path': str(base), 'identity': psrc.identity}, 'parent_identity': root_id,
+               'unchanged_episodes': unchanged,
+               'appended': {'episodes': [n_base, n_base + k], 'source_repo': a.source_repo, 'source_label': label,
+                            'new_task': bool(a.new_task), 'caption': caption, 'task_index': tidx,
                             'source_revision': a.source_revision, 'source_path': str(add), 'task': a.task,
                             'val_episodes': sorted(n_base + v for v in val), 'note': a.note},
-               'select': {'replace_old_recordings': {'--taptic_exclude_sources': sorted(set(tmpl.source_repo.astype(str)))},
-                          'keep_both': {'--taptic_exclude_sources': []}},
+               'appended_before': before,
+               'select': {'replace_old_recordings': {'--taptic_exclude_sources': replace_sel},
+                          'keep_both': {'--taptic_exclude_sources': keep_sel},
+                          'only_this_task': {'--taptic_exclude_sources': sorted(set(eb.source_repo.astype(str)))}},
                'created': datetime.datetime.now().isoformat(timespec='seconds'),
                'tool': 'scripts/taptic/append_recordings.py', 'verification': ver}
     (out / 'meta/derived_from.json').write_text(json.dumps(derived, indent=1))
     with open(out / 'README.md', 'a') as f:
-        f.write(f"\n\n## Derived dataset: {a.source_repo} appended (trex-touch)\n\n"
+        f.write(f"\n\n## Derived dataset: {a.source_repo} appended as `{label}` (trex-touch)\n\n"
                 f"Built {derived['created']} by `scripts/taptic/append_recordings.py` from this dataset plus "
                 f"`{a.source_repo}` (revision {a.source_revision or 'unrecorded'}). {a.note}\n\n"
                 f"- Episodes 0..{n_base - 1}: the parent, rows unchanged. Episodes {n_base}..{n_base + k - 1}: the {k} "
                 f"added `{a.task}` recordings (native ~80 Hz sidecar; no primitive labels: subtask_index -1); "
                 f"val = {sorted(n_base + v for v in val)}.\n"
-                f"- The old `{a.task}` recordings are still here: train with `--taptic_exclude_sources "
-                f"{' '.join(sorted(set(tmpl.source_repo.astype(str))))}` to replace them, or without it to keep both.\n"
+                + (f"- New task `{a.task}` (caption: {caption!r}, task_index {tidx}): train on it alone with "
+                   f"`--taptic_exclude_sources {' '.join(sorted(set(eb.source_repo.astype(str))))}`.\n" if a.new_task else
+                   f"- The old `{a.task}` recordings are still here: train with `--taptic_exclude_sources "
+                   f"{' '.join(replace_sel)}` to replace them (and every earlier replaced task), or with "
+                   f"`{' '.join(keep_sel) or '(nothing)'}` to keep both versions of this task.\n") +
                 f"- Provenance and verification: `meta/derived_from.json`.\n")
     print(json.dumps(ver, indent=1))
     ok = same_rows and same_meta and clock_ok and anchors > 0

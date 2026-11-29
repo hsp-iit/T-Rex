@@ -427,6 +427,93 @@ def test_derived_dataset_loads_with_selection(env):
         TRexTapticDataset(cfg2, env.proc, SimpleNamespace(print=print), _stats=stats)
 
 
+def _append_tool():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location('append_recordings', REPO / 'scripts/taptic/append_recordings.py')
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_chain_provenance_keeps_the_original_export():
+    """Appending to a derived dataset keeps the root export as parent_identity / unchanged episodes (what the loader
+    checks the touch encoder and the risk statistics against); selections accumulate; a plain base is unchanged."""
+    cp = _append_tool().chain_provenance
+    assert cp(None, 'v1id', 5, ['A', 'A']) == ('v1id', [0, 1, 2, 3, 4], [], ['A'], [])
+    base = {'parent_identity': 'v1id', 'unchanged_episodes': [0, 1, 2], 'appended': {'source_repo': 'U'},
+            'select': {'replace_old_recordings': {'--taptic_exclude_sources': ['OLD_U']}}}
+    root, unchanged, before, replace, keep = cp(base, 'v1u30id', 4, ['OLD_I'])
+    assert root == 'v1id' and unchanged == [0, 1, 2] and before == [{'source_repo': 'U'}]
+    assert replace == ['OLD_I', 'OLD_U'] and keep == ['OLD_U']
+
+
+
+def test_new_task_entry_adds_the_recording_instruction():
+    """--new-task (28 Nov): caption = the recording's single instruction (or --caption), next task_index, BASE rows
+    unchanged; an existing caption keeps its index; several instructions without --caption are refused."""
+    import pandas as pd
+    nte = _append_tool().new_task_entry
+    base = pd.DataFrame({'task_index': [0, 1]}, index=pd.Index(['Wipe the table.', 'Unscrew the cap.'], name='task'))
+    rec = pd.DataFrame({'task_index': [0]}, index=pd.Index(['Insert the coin into the piggy bank.'], name='task'))
+    cap, idx, out = nte(base, rec)
+    assert cap == 'Insert the coin into the piggy bank.' and idx == 2
+    assert list(out.index) == list(base.index) + [cap] and out['task_index'].tolist() == [0, 1, 2]
+    assert out.index.name == 'task' and out['task_index'].dtype == base['task_index'].dtype
+    assert nte(base, rec, 'Unscrew the cap.')[:2] == ('Unscrew the cap.', 1)
+    assert nte(base, rec, 'Custom.')[:2] == ('Custom.', 2)
+    two = pd.DataFrame({'task_index': [0, 1]}, index=pd.Index(['a', 'b'], name='task'))
+    with pytest.raises(SystemExit):
+        nte(base, two)
+
+DERIVED2 = os.environ.get('TAPTIC_DERIVED2_ROOT')
+RISK_REAL = REPO / 'docs/taptic_ours/risk_stats.json'
+
+
+@real
+@pytest.mark.skipif(not DERIVED2 or not VQ_REAL, reason='set TAPTIC_DERIVED2_ROOT and TAPTIC_VQVAE')
+def test_chained_derived_dataset_replaces_both_tasks(env):
+    """v1 + re-collected unscrew + re-collected insert game (26 Nov): provenance names v1; the replace selection drops
+    both old 10 Hz tasks; the new insert-game episodes are native touch (finite event threshold); the owner's touch
+    encoder and the v1 risk statistics are accepted; the old insert-game source entry is intact."""
+    import json
+    from qwen_vla.taptic_dataset import TRexTapticDataset
+    from taptic.data import Source
+    src = Source(DERIVED2)
+    d = src.derived_from
+    v = d['verification']
+    assert v['parent_rows_identical'] and v['parent_episode_meta_identical'] and v['added_frames_and_clocks_ok']
+    blob = torch.load(VQ_REAL, map_location='cpu', weights_only=False)['data']
+    assert blob['source_identity'] == d['parent_identity'] != src.identity
+    assert set(blob['train_episodes']) <= set(d['unchanged_episodes'])
+    a0, a1 = d['appended']['episodes']
+    lab = d['appended']['source_label']
+    e = src.episodes
+    assert lab != d['appended']['source_repo'] and set(e.index[e.source_repo == lab]) == set(range(a0, a1))
+    assert not e.loc[a0:a1 - 1, 'tactile_interpolated'].any() and len(d['appended_before']) == 1
+    sel = d['select']['replace_old_recordings']['--taptic_exclude_sources']
+    assert sel == ['TAPTIC/insert_game_object_cylinder', 'TAPTIC/unscrew_the_bottle']
+    tinfo = json.loads((Path(DERIVED2) / 'tactile_raw/info.json').read_text())['sources']
+    assert tinfo['TAPTIC/insert_game_object_cylinder'].get('legacy_inline_10hz') and not tinfo[lab]['legacy_inline_10hz']
+    stats = json.loads((REPO / 'docs/taptic_train_stats_trex_q_v1u30ig_fresh.json').read_text())
+    cfg = copy.copy(env.cfg)
+    cfg.lerobot_root, cfg.vqvae_ckpt, cfg.tactile_f6_stats_ckpt = DERIVED2, VQ_REAL, VQ_REAL
+    cfg.tactile_delay_ms, cfg.cascaded_split_mode = [0], 'fixed'
+    cfg.use_risk_tokens, cfg.risk_stats = 1, str(RISK_REAL)
+    cfg.taptic_exclude_sources = sel
+    cfg.tactile_event_weight, cfg.tactile_event_tasks = 5., FORCE_TASKS
+    ds = TRexTapticDataset(cfg, env.proc, SimpleNamespace(print=print), _stats=stats)
+    repos = set(ds.scope.source_repo)
+    assert not repos & set(sel) and lab in repos and 'TAPTIC/unscrew_the_bottle_fs65' in repos
+    assert ds.event_jump['insert_game_object_cylinder'] < float('inf')
+    i = next(i for i, (ep, t) in enumerate(ds._rows) if ds.source.episodes.loc[ep, 'source_repo'] == lab and t > 60)
+    x = ds[i]
+    assert x['force_valid'] and np.isfinite(x['action_chunk']).all()
+    cfg2 = copy.copy(cfg)
+    cfg2.taptic_exclude_sources = ['TAPTIC/unscrew_the_bottle']      # wrong selection for the stats file
+    with pytest.raises(ValueError):
+        TRexTapticDataset(cfg2, env.proc, SimpleNamespace(print=print), _stats=stats)
+
+
 OFF = os.environ.get('TAPTIC_OFF_ROOT')
 
 
