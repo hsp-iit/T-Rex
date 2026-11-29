@@ -1,0 +1,2 @@
+# the policy weights (8.4 GB) are sent separately: copy them here, never commit them
+checkpoint/model.pt

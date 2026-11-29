@@ -4,7 +4,7 @@
 No robot I/O: the caller feeds the two camera frames, the XHand fingertip force stream and the end-effector pose;
 the wrapper returns 16 absolute commands. It runs the computation behind the 'tau0.4' rows of the TAPTIC offline
 evaluation (the deployed output): the action expert runs 6 of the 10 flow steps from vision, the tactile expert
-finishes them with the current touch. Guide for the first robot test: docs/TAPTIC_PIGGYBANK_ROBOT_TEST.md.
+finishes them with the current touch. Guide for the first robot test: deploy/taptic_piggybank_20261129/README.md.
 
     import sys; sys.path.insert(0, '<repo>/scripts/taptic/deploy')
     from taptic_policy import TapticPolicy

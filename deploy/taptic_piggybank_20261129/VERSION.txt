@@ -1,0 +1,23 @@
+Bundle taptic_piggybank_20261129 (built 29 Nov 2026)
+
+Policy     checkpoint-59-11340 (epoch 60 of 60, step 11340) of the post-train run
+           posttrain-insert_coin_piggybank-from-IGV/run-20261128_164802
+Task       "Insert the coin into the piggy bank."
+Data       Hugging Face TAPTIC/insert_coin_piggybank @ 0ef6b510dcb4c255f9cb1e43146a8fbbb3e33d85
+           (101 recordings; held out: episodes 8 9 20 41 61 69 71 83 95 97)
+Start      insert-game baseline, checkpoint-9-24000 of selfhand+contact3+event5-v1u30ig-vq2/run-20261127_022340
+
+Code       https://github.com/hsp-iit/T-Rex  branch gcaddeo/taptic-piggybank (this folder: deploy/taptic_piggybank_20261129,
+           added in the commit after 6204762; check out the branch head)
+           6204762b292ff3422d52b2f9552e71e496f81195  deployment wrapper + robot-test guide
+           68bcad8803e6894b1822bd84c718fe8f5d488a9f  data tool (append a recording as a new task)
+           7d824236a2b9cb3162f8caad0b9bb8a32ddf0537  training code of this checkpoint (identical to the run's code snapshot)
+           base: cdbbad4ef18f783bcef2723169137722b7f69866 (mfincato/trex-ours, "Retrained vqvae")
+Wrapper    scripts/taptic/deploy/taptic_policy.py  (fixed split 0.4 = the deployed output of the offline evaluation)
+Weights    checkpoint/model.pt (8.4 GB) is NOT in git: sent separately, sha256 in SHA256SUMS
+Encoder    touch_encoder/vq2_k64x2_delta.pt (touch encoder + force statistics used in training)
+Base model Qwen/Qwen3-VL-2B-Instruct (Hugging Face; config, tokenizer, processor; weights replaced by model.pt)
+
+Self-test  selftest/piggybank_selftest.npz: 8 decisions of held-out episode 41, outputs computed on an NVIDIA L40S,
+           torch 2.6.0+cu124, transformers 4.57.3. PASS on L40S (0.00 mm), H200 (1.02 mm), fresh environment (0.00 mm).
+Offline    held-out position error 17.9 mm (before fine-tuning 30.8 mm), wrist rotation 3.7 deg, fingers 3.6 deg

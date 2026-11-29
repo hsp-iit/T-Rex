@@ -9,22 +9,28 @@ coin in, and how it fails, is what this test should tell us.
 
 ## 1. What you receive
 
-The bundle `taptic_piggybank_20261129` (folder or `.tar`, ~8.4 GB):
+Everything except the policy weights is in this folder of the repository, `deploy/taptic_piggybank_20261129/`
+(branch `gcaddeo/taptic-piggybank`):
 
 | path | content |
 |---|---|
-| `checkpoint/` | the policy: `model.pt` (8.4 GB), `training_args.json`, `stats_data.json` (action normalization, used automatically), `config.json`, `processor/` |
+| `checkpoint/` | the policy: `training_args.json`, `stats_data.json` (action normalization, used automatically), `config.json`, `processor/`, and `model.pt` once you add it (below) |
 | `touch_encoder/vq2_k64x2_delta.pt` | the touch encoder and force statistics the policy was trained with (required) |
 | `selftest/piggybank_selftest.npz` | 8 recorded decisions with the outputs computed on the training cluster, to check your installation (section 3) |
 | `VERSION.txt` | code commits, checkpoint origin, dataset revision |
-| `SHA256SUMS` | checksums of every file |
+| `SHA256SUMS` | checksums of every file, `model.pt` included |
 
-Check the copy first: `cd taptic_piggybank_20261129 && sha256sum -c SHA256SUMS`.
+**The weights `model.pt` (8.4 GB) come separately.** Copy the file into `checkpoint/` of this folder (git ignores it
+there, so it is never committed by mistake), then check everything:
+
+```bash
+cd deploy/taptic_piggybank_20261129 && sha256sum -c SHA256SUMS
+```
 
 ## 2. Setup (once per machine)
 
-**Code.** Branch `gcaddeo/taptic-piggybank` of `https://github.com/hsp-iit/T-Rex` (the exact commit is in
-`VERSION.txt`). The wrapper is `scripts/taptic/deploy/taptic_policy.py`; it only needs the repository's own packages
+**Code.** Branch `gcaddeo/taptic-piggybank` of `https://github.com/hsp-iit/T-Rex` (commits in `VERSION.txt`). The
+commands below run from the repository root. The wrapper is `scripts/taptic/deploy/taptic_policy.py`; it only needs the repository's own packages
 (`qwen_vla`, `taptic`, `tactile_vqvae`, ...), not an install step.
 
 ```bash
@@ -59,16 +65,17 @@ the arm pose) through your installation and compares the commands with the ones 
 with the same inputs and the same sampling noise.
 
 ```bash
+D=deploy/taptic_piggybank_20261129
 python scripts/taptic/deploy/taptic_policy.py selftest \
-    --ckpt <bundle>/checkpoint --vqvae <bundle>/touch_encoder/vq2_k64x2_delta.pt \
-    --model_path ~/models/Qwen3-VL-2B-Instruct --data <bundle>/selftest/piggybank_selftest.npz
+    --ckpt $D/checkpoint --vqvae $D/touch_encoder/vq2_k64x2_delta.pt \
+    --model_path ~/models/Qwen3-VL-2B-Instruct --data $D/selftest/piggybank_selftest.npz
 ```
 
 It ends with one line, `SELFTEST PASS` or `SELFTEST FAIL`, and also prints the time per decision and the GPU memory on
 your machine. Pass = position within 2 mm on average (8 mm at most), rotation within 0.5°, fingers within 1°, and
 identical touch inputs. The same GPU type reproduces the outputs exactly; another GPU type differs by about a
 millimetre because the model runs in bfloat16 (measured below). A larger difference means something is off in the
-installation (package versions, base model files, or a changed file in the bundle).
+installation (package versions, base model files, or a changed file: run `sha256sum -c SHA256SUMS`).
 
 Measured on the training cluster (the whole self-test takes under a minute, mostly loading the model):
 
@@ -84,13 +91,15 @@ Measured on the training cluster (the whole self-test takes under a minute, most
 ### Calling the policy
 
 ```python
-import sys, time
-sys.path.insert(0, '<T-Rex>/scripts/taptic/deploy')
+import os, sys, time
+REPO = '/path/to/T-Rex'                           # your clone
+sys.path.insert(0, f'{REPO}/scripts/taptic/deploy')
 from taptic_policy import TapticPolicy
 
-pol = TapticPolicy('<bundle>/checkpoint',
-                   vqvae='<bundle>/touch_encoder/vq2_k64x2_delta.pt',
-                   model_path='~/models/Qwen3-VL-2B-Instruct',      # expand ~ yourself if needed
+D = f'{REPO}/deploy/taptic_piggybank_20261129'
+pol = TapticPolicy(f'{D}/checkpoint',
+                   vqvae=f'{D}/touch_encoder/vq2_k64x2_delta.pt',
+                   model_path=os.path.expanduser('~/models/Qwen3-VL-2B-Instruct'),
                    caption='Insert the coin into the piggy bank.')  # exactly the training instruction
 
 pol.reset()                                       # at the start of every episode
@@ -196,4 +205,4 @@ motion over the 1.6 s plan; one sample per decision, as on the robot; lower = be
   recordings it reproduces that evaluation (0.04 mm when run batched like it) and converts to absolute commands
   exactly.
 
-Questions: ask the person who sent you the bundle.
+Questions: ask the person who sent you this guide.
