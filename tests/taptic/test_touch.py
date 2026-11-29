@@ -672,3 +672,99 @@ def test_launcher_passes_resume_options_only_when_set(tmp_path):
     assert got['resume_state_every'] == 1250 and got['resume_from_state'] == 'auto'
     keys = ('resume_state_every', 'resume_from_state')
     assert {k: v for k, v in got.items() if k not in keys} == {k: v for k, v in base.items() if k not in keys}
+
+
+
+def test_launcher_post_train_switches(tmp_path):
+    """Post-train (28 Nov): RESUME_SOURCE=midtrain keeps the resumed tactile expert, WEIGHT_DECAY / SAVE_FREQ /
+    TACTILE_FORCE_TASKS / TACTILE_EVENT_TASKS reach the parser; unset = the previous arguments (pretrain, 0.01, 2,
+    trainer defaults); an unknown RESUME_SOURCE is refused."""
+    import subprocess
+    from test_ours_model import _parse_launcher
+    env = dict(TAPTIC_ROOT=str(tmp_path / 'data'), MODEL_PATH='m', VQVAE_CKPT='vq.pt', OUTPUT_DIR=str(tmp_path / 'o'),
+               RUN_NAME='r', EXPERIMENT_NAME='e', VARIANT='vanilla', RESUME_CHECKPOINT='ck')
+    L_ = 'scripts/midtrain_taptic_ours.sh'
+    base = _parse_launcher(L_, env, tmp_path)
+    assert (base['resume_source'], base['weight_decay'], base['save_freq']) == ('pretrain', .01, 2)
+    assert 'insert_credit_card' in base['tactile_force_tasks'] and 'insert_coin_piggybank' not in base['tactile_event_tasks']
+    tasks = 'insert_coin_piggybank dosing_pipette'
+    got = _parse_launcher(L_, {**env, 'RESUME_SOURCE': 'midtrain', 'WEIGHT_DECAY': '0', 'SAVE_FREQ': '5',
+                               'TACTILE_FORCE_TASKS': tasks, 'TACTILE_EVENT_TASKS': tasks}, tmp_path)
+    assert (got['resume_source'], got['weight_decay'], got['save_freq']) == ('midtrain', 0., 5)
+    assert got['tactile_force_tasks'] == got['tactile_event_tasks'] == tasks.split()
+    keys = ('resume_source', 'weight_decay', 'save_freq', 'tactile_force_tasks', 'tactile_event_tasks')
+    assert {k: v for k, v in got.items() if k not in keys} == {k: v for k, v in base.items() if k not in keys}
+    bad = subprocess.run(['bash', '-c', 'accelerate() { :; }; export -f accelerate; bash ' + str(REPO / L_)],
+                         env={**os.environ, **env, 'RESUME_SOURCE': 'x'}, capture_output=True, text=True)
+    assert bad.returncode == 2 and 'RESUME_SOURCE' in bad.stderr
+
+def test_launcher_force_only_switches_codes_off(tmp_path):
+    """TACTILE_CODES=0 drops the VQ-VAE code tokens and changes nothing else; unset = codes on (unchanged)."""
+    from test_ours_model import _parse_launcher
+    env = dict(TAPTIC_ROOT=str(tmp_path / 'data'), MODEL_PATH='m', VQVAE_CKPT='vq.pt', OUTPUT_DIR=str(tmp_path / 'o'),
+               RUN_NAME='r', EXPERIMENT_NAME='e', VARIANT='vanilla')
+    base = _parse_launcher('scripts/midtrain_taptic_ours.sh', env, tmp_path)
+    assert base['use_tactile_vqvae'] == 1
+    assert _parse_launcher('scripts/midtrain_taptic_ours.sh', {**env, 'TACTILE_CODES': '1'}, tmp_path) == base
+    got = _parse_launcher('scripts/midtrain_taptic_ours.sh', {**env, 'TACTILE_CODES': '0'}, tmp_path)
+    assert got['use_tactile_vqvae'] == 0 and got['use_tactile_vec'] == 1
+    assert got['tactile_f6_stats_ckpt'] == base['tactile_f6_stats_ckpt'] == 'vq.pt'
+    assert {k: v for k, v in got.items() if k != 'use_tactile_vqvae'} == \
+        {k: v for k, v in base.items() if k != 'use_tactile_vqvae'}
+
+
+def test_force_only_config_is_valid_for_taptic():
+    """sdk_force with codes off passes the TAPTIC checks; codes without the embedded VQ-VAE are still refused."""
+    import types
+    from qwen_vla.taptic_dataset import validate_config
+    cfg = types.SimpleNamespace(action_dim=21, action_chunk=16, taptic_tactile_input='sdk_force', use_tactile_deform=0,
+                                use_tactile_vqvae=0, use_tactile_code=0, use_tactile_vec=1, tactile_delay_offsets=[0])
+    validate_config(cfg)
+    cfg.use_tactile_code = 1
+    import pytest
+    with pytest.raises(ValueError):
+        validate_config(cfg)
+
+
+def test_resume_load_allows_deepspeed_objects_only_during_the_load(tmp_path, monkeypatch):
+    """GPU resume check 5897: DeepSpeed's optimizer partitions failed the default weights_only torch.load.
+    load_resume_state turns full unpickling on for its own loads only and restores the environment."""
+    import json, os, types
+    import torch
+    import midtrain as trainer
+    d = tmp_path / 'state'; d.mkdir()
+    (d / 'progress.json').write_text(json.dumps({'fingerprint': {'a': 1}, 'epoch': 0, 'global_step': 4,
+                                                 'batches_done_in_epoch': 4}))
+    sched = torch.optim.lr_scheduler.LambdaLR(torch.optim.SGD([torch.nn.Parameter(torch.zeros(1))], lr=1.0),
+                                              lambda s: 1.0)
+    torch.save(sched.state_dict(), d / 'lr_scheduler.pt')
+    seen = {}
+    acc = types.SimpleNamespace(load_state=lambda p: seen.setdefault('env', os.environ.get('TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD')),
+                                print=lambda *a, **k: None)
+    monkeypatch.delenv('TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD', raising=False)
+    args = types.SimpleNamespace(resume_from_state=str(d))
+    assert trainer.load_resume_state(acc, args, sched, {'a': 1})['global_step'] == 4
+    assert seen['env'] == '1' and 'TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD' not in os.environ
+
+
+def test_launcher_context_curriculum(tmp_path):
+    """Context curriculum (26 Nov): flags only when TACTILE_CONTEXT_CURRICULUM is set (unset/none = unchanged);
+    risk-weighted adds --risk_stats for vanilla (r_F without risk tokens); ours keeps its own risk statistics."""
+    from test_ours_model import _parse_launcher
+    env = dict(TAPTIC_ROOT=str(tmp_path / 'data'), MODEL_PATH='m', VQVAE_CKPT='vq.pt', OUTPUT_DIR=str(tmp_path / 'o'),
+               RUN_NAME='r', EXPERIMENT_NAME='e', VARIANT='vanilla')
+    L_ = 'scripts/midtrain_taptic_ours.sh'
+    base = _parse_launcher(L_, env, tmp_path)
+    assert base['tactile_context_curriculum'] == 'none' and base['risk_stats'] == ''
+    assert _parse_launcher(L_, {**env, 'TACTILE_CONTEXT_CURRICULUM': 'none'}, tmp_path) == base
+    got = _parse_launcher(L_, {**env, 'TACTILE_CONTEXT_CURRICULUM': 'linear'}, tmp_path)
+    keys = ('tactile_context_curriculum', 'tactile_context_keep_start', 'tactile_context_ramp_end')
+    assert (got['tactile_context_curriculum'], got['tactile_context_keep_start'], got['tactile_context_ramp_end'],
+            got['tactile_context_risk_weighted'], got['risk_stats']) == ('linear', 0., .75, 0, '')
+    assert {k: v for k, v in got.items() if k not in keys} == {k: v for k, v in base.items() if k not in keys}
+    rw = _parse_launcher(L_, {**env, 'TACTILE_CONTEXT_CURRICULUM': 'linear', 'TACTILE_CONTEXT_RISK_WEIGHTED': '1'}, tmp_path)
+    assert rw['tactile_context_risk_weighted'] == 1 and rw['use_risk_tokens'] == 0
+    assert rw['risk_stats'].endswith('docs/taptic_ours/risk_stats.json')
+    o = _parse_launcher(L_, {**env, 'VARIANT': 'ours', 'TACTILE_CONTEXT_CURRICULUM': 'linear',
+                             'TACTILE_CONTEXT_RISK_WEIGHTED': '1'}, tmp_path)
+    assert o['tactile_context_risk_weighted'] == 1 and o['use_risk_tokens'] == 1 and o['risk_stats'].endswith('risk_stats.json')

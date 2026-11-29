@@ -24,6 +24,12 @@ PROJECT_ROOT=$(cd "$(dirname "$0")/.." && pwd)
 TAPTIC_STATS=${TAPTIC_STATS:-${PROJECT_ROOT}/docs/taptic_train_stats.json}
 RISK_STATS=${RISK_STATS:-${PROJECT_ROOT}/docs/taptic_ours/risk_stats.json}
 RESUME_CHECKPOINT=${RESUME_CHECKPOINT:-}      # optional pretrain checkpoint (same for every variant)
+# Post-train (28 Nov, docs/TOUCH_MODULES.md): RESUME_SOURCE=midtrain starts from a finished midtrain checkpoint and keeps
+# its tactile expert (T-Rex scripts/train.sh); default pretrain = re-initialized tactile expert (unchanged).
+RESUME_SOURCE=${RESUME_SOURCE:-pretrain}
+case "${RESUME_SOURCE}" in pretrain|midtrain) ;; *) echo "RESUME_SOURCE must be pretrain or midtrain" >&2; exit 2 ;; esac
+WEIGHT_DECAY=${WEIGHT_DECAY:-0.01}             # T-Rex post-train uses 0
+SAVE_FREQ=${SAVE_FREQ:-2}                     # epochs between checkpoints
 NUM_GPUS=${NUM_GPUS:-8}
 NUM_MACHINES=${NUM_MACHINES:-1}
 MACHINE_RANK=${MACHINE_RANK:-0}
@@ -75,11 +81,38 @@ TOUCH_ARGS=(--tactile_history_span_ms "${TACTILE_HISTORY_SPAN_MS}" --tactile_his
 if [[ -n "${TAPTIC_VQVAE_SOURCE_IDENTITY}" ]]; then   # only when set: an empty argument can be lost on the way
   TOUCH_ARGS+=(--taptic_vqvae_source_identity "${TAPTIC_VQVAE_SOURCE_IDENTITY}")
 fi
+# Task lists of the contact weight (contact3) and of the touch-event weight (event5): only when set (a new task, e.g. the
+# piggybank post-train, joins them); unset = the trainer's defaults (the five force tasks), unchanged.
+if [[ -n "${TACTILE_FORCE_TASKS:-}" ]]; then TOUCH_ARGS+=(--tactile_force_tasks ${TACTILE_FORCE_TASKS}); fi
+if [[ -n "${TACTILE_EVENT_TASKS:-}" ]]; then TOUCH_ARGS+=(--tactile_event_tasks ${TACTILE_EVENT_TASKS}); fi
 # Restartable training (docs/TOUCH_MODULES.md): save the full training state every N micro-steps; continue from it.
 RESUME_STATE_EVERY=${RESUME_STATE_EVERY:-0}
 RESUME_FROM_STATE=${RESUME_FROM_STATE:-}
 if [[ "${RESUME_STATE_EVERY}" != "0" ]]; then TOUCH_ARGS+=(--resume_state_every "${RESUME_STATE_EVERY}"); fi
 if [[ -n "${RESUME_FROM_STATE}" ]]; then TOUCH_ARGS+=(--resume_from_state "${RESUME_FROM_STATE}"); fi
+# Touch codes (docs/TOUCH_MODULES.md): TACTILE_CODES=0 = force tokens only, no VQ-VAE code tokens (third arm of the
+# encoder comparison). VQVAE_CKPT still supplies the train-only force statistics and its dataset checks.
+TACTILE_CODES=${TACTILE_CODES:-1}
+case "${TACTILE_CODES}" in 1) USE_TACTILE_VQVAE=1 ;; 0) USE_TACTILE_VQVAE=0 ;; *) echo "TACTILE_CODES must be 0 or 1" >&2; exit 2 ;; esac
+# Context curriculum (docs/TOUCH_MODULES.md, FACTR follow-up, 26 Nov): weight on the Tactile expert's attention to its
+# whole cached context: each training sample keeps it with probability linear from TACTILE_CONTEXT_KEEP_START to 1 at
+# TACTILE_CONTEXT_RAMP_END of training, otherwise it is hidden. TACTILE_CONTEXT_RISK_WEIGHTED=1: hiding probability
+# scaled by each sample's r_F (vanilla gets --risk_stats for r_F, no risk tokens). none = baseline, no flag passed.
+TACTILE_CONTEXT_CURRICULUM=${TACTILE_CONTEXT_CURRICULUM:-none}
+TACTILE_CONTEXT_KEEP_START=${TACTILE_CONTEXT_KEEP_START:-0}
+TACTILE_CONTEXT_RAMP_END=${TACTILE_CONTEXT_RAMP_END:-0.75}
+TACTILE_CONTEXT_RISK_WEIGHTED=${TACTILE_CONTEXT_RISK_WEIGHTED:-0}
+if [[ "${TACTILE_CONTEXT_CURRICULUM}" != "none" ]]; then
+  TOUCH_ARGS+=(--tactile_context_curriculum "${TACTILE_CONTEXT_CURRICULUM}"
+               --tactile_context_keep_start "${TACTILE_CONTEXT_KEEP_START}"
+               --tactile_context_ramp_end "${TACTILE_CONTEXT_RAMP_END}")
+  if [[ "${TACTILE_CONTEXT_RISK_WEIGHTED}" == "1" ]]; then
+    TOUCH_ARGS+=(--tactile_context_risk_weighted 1)
+    if [[ "$VARIANT" == "vanilla" ]]; then TOUCH_ARGS+=(--risk_stats "${RISK_STATS}"); fi
+  fi
+elif [[ "${TACTILE_CONTEXT_RISK_WEIGHTED}" != "0" ]]; then
+  echo "TACTILE_CONTEXT_RISK_WEIGHTED needs TACTILE_CONTEXT_CURRICULUM" >&2; exit 2
+fi
 EXPERIMENT_NAME=${EXPERIMENT_NAME:-trex_midtrain_taptic_${VARIANT}}
 RUN_NAME=${RUN_NAME:-${EXPERIMENT_NAME}_$(date +%m%d_%H%M)}
 
@@ -106,7 +139,7 @@ export WANDB_MODE=${WANDB_MODE:-offline}
 
 RESUME_ARGS=()
 if [[ -n "$RESUME_CHECKPOINT" ]]; then
-    RESUME_ARGS=(--resume_checkpoint "$RESUME_CHECKPOINT" --resume_source pretrain)
+    RESUME_ARGS=(--resume_checkpoint "$RESUME_CHECKPOINT" --resume_source "${RESUME_SOURCE}")
 fi
 
 accelerate launch \
@@ -126,14 +159,14 @@ accelerate launch \
     --taptic_stats "${TAPTIC_STATS}" \
     --taptic_tactile_input sdk_force \
     --n_epochs "${EPOCHS}" \
-    --save_freq 2 \
+    --save_freq "${SAVE_FREQ}" \
     --action_dim 21 \
     --action_chunk 16 \
     --train_bsz_per_gpu "${TRAIN_BSZ}" \
     --learning_rate "${LR}" \
     --min_lr_ratio 0 \
     --warmup_rates 0.03 \
-    --weight_decay 0.01 \
+    --weight_decay "${WEIGHT_DECAY}" \
     --gradient_accumulation_steps "${GRAD_ACCUM}" \
     --max_train_steps "${MAX_TRAIN_STEPS}" \
     --max_ckpts "${MAX_CKPTS}" \
@@ -144,7 +177,7 @@ accelerate launch \
     --use_robot_state 0 \
     --use_tactile_vec 1 \
     --use_tactile_deform 0 \
-    --use_tactile_vqvae 1 \
+    --use_tactile_vqvae "${USE_TACTILE_VQVAE}" \
     --vqvae_ckpt "${VQVAE_CKPT}" \
     --tactile_f6_stats_ckpt "${VQVAE_CKPT}" \
     --tactile_intermediate_size 1536 \

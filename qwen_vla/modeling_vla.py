@@ -1208,8 +1208,13 @@ class Qwen3VLVLAModel(nn.Module):
         risk: Optional[torch.Tensor] = None,
         risk_valid: Optional[torch.Tensor] = None,
         return_hidden: bool = False,
+        hide_context: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Single tactile-only forward at (x_τ, τ) for cascaded training.
+
+        hide_context (trex touch, context curriculum; None = unchanged): per-sample bool ([B] or scalar); True
+        hides ALL cached [latent | action] keys from that sample's Tactile-expert queries in every layer (through
+        the backbone's padding mask, so the backbone file stays the original); its own tokens stay visible.
 
         return_hidden=True also returns the Tactile expert's last hidden states of the
         chunk tokens [B, n_chunk, H] (input of the future-risk head).
@@ -1266,6 +1271,18 @@ class Qwen3VLVLAModel(nn.Module):
         # I nuovi token tattili devono occupare posizioni successive a quelle della cache.
         tac_pos = extended_pos[..., -n_tac_seq:]
 
+        mask_kw = {}
+        if hide_context is not None:
+            h = torch.as_tensor(hide_context, device=device).reshape(-1)
+            if h.dtype != torch.bool:
+                raise ValueError('hide_context must be boolean')
+            if h.numel() == 1:
+                h = h.expand(B)
+            if h.shape[0] != B:
+                raise ValueError('hide_context must be a scalar or [B]')
+            if bool(h.any()):    # no mask at all when nothing is hidden: the call stays the baseline's
+                mask_kw['attention_mask'] = (~h)[:, None].expand(B, cached_kv.get_seq_length()).long()
+
         outputs = self.model(
             inputs_embeds=full_embeds,
             position_ids=tac_pos,
@@ -1274,6 +1291,7 @@ class Qwen3VLVLAModel(nn.Module):
             latent_indexes=torch.arange(0, 0, device=device), # indici latent vuoti
             action_indexes=torch.arange(0, 0, device=device), # indici action vuoti
             tactile_indexes=torch.arange(0, n_tac_seq, device=device), # tutti i nuovi token sono assegnati al tactile expert
+            **mask_kw,
         ) 
 
         hidden = outputs.last_hidden_state

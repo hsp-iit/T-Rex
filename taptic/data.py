@@ -100,7 +100,9 @@ class Source:
         return d
 
     def clocks(self, ep):
-        fr = pd.read_parquet(self.root / f'tactile_raw/episode_{ep:06d}_frames.parquet')
+        # single-threaded read, same data: a risk-gated run froze inside a threaded parquet read here
+        # (anchor_risk -> clocks, smoke 27 Nov), the same deadlock frames() avoids since 25 Nov
+        fr = pd.read_parquet(self.root / f'tactile_raw/episode_{ep:06d}_frames.parquet', use_threads=False)
         fr = fr.sort_values('frame_index')
         if not np.array_equal(fr.frame_index, np.arange(int(self.episodes.loc[ep, 'length']))):
             raise ValueError(f'episode {ep}: inconsistent tactile frames')
@@ -119,7 +121,7 @@ class Source:
         return starts[bad[starts + 15] == bad[starts]]
 
     def tactile(self, ep):
-        sm = pd.read_parquet(self.root / f'tactile_raw/episode_{ep:06d}_right.parquet')
+        sm = pd.read_parquet(self.root / f'tactile_raw/episode_{ep:06d}_right.parquet', use_threads=False)
         # Synthetic interpolation is never treated as a recorded observation.
         if 'interpolated' in sm:
             sm = sm[~sm.interpolated]

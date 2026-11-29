@@ -571,3 +571,82 @@ def test_save_checkpoint_writes_contract_and_reloads(tmp_path):
         load_with_contract(tiny(risk=False), sd, architecture_from_training_args(ta), log=lambda *a: None)
     # Pre-contract checkpoints (no "architecture" block) are read as risk-free.
     assert architecture_from_training_args({'model_path': 'x'})['risk_tokens'] is False
+
+
+# ── context curriculum (FACTR follow-up, 26 Nov) ────────────────────────────
+
+def _without_context(cache):
+    from transformers.cache_utils import DynamicCache, DynamicLayer
+    new = DynamicCache()
+    for layer in cache.layers:
+        nl = DynamicLayer()
+        nl.dtype, nl.device = layer.dtype, layer.device
+        nl.keys, nl.values = layer.keys[..., :0, :].clone(), layer.values[..., :0, :].clone()
+        nl.is_initialized = True
+        new.layers.append(nl)
+    return new
+
+
+def test_hide_context_identity_removal_and_per_sample():
+    m, c = tiny(risk=False), ctx()
+    with torch.no_grad(), AC:
+        x, cache, nact, tau = partial(m, c, 6, risk=False)
+        xt, tt, _ = tactile_training_pair(c['noise'] * 0, c['noise'], torch.full((B,), .5), Handover(6))
+        kw = tac_kw(c, risk=False)
+        v_none = m.tactile_flow_train_step(cache, c['pos'], nact, xt, tt, **kw)
+        v_keep = m.tactile_flow_train_step(cache, c['pos'], nact, xt, tt, hide_context=torch.tensor([False, False]), **kw)
+        v_hide = m.tactile_flow_train_step(cache, c['pos'], nact, xt, tt, hide_context=torch.tensor(True), **kw)
+        v_empty = m.tactile_flow_train_step(_without_context(cache), c['pos'], nact, xt, tt, **kw)
+        v_mix = m.tactile_flow_train_step(cache, c['pos'], nact, xt, tt, hide_context=torch.tensor([True, False]), **kw)
+        assert cache.get_seq_length() == L + nact                       # never mutates the handover
+        with pytest.raises(ValueError):
+            m.tactile_flow_train_step(cache, c['pos'], nact, xt, tt, hide_context=torch.tensor([.5, 1.]), **kw)
+    assert torch.equal(v_keep, v_none)                                  # nothing hidden: bit-identical
+    assert torch.allclose(v_hide.float(), v_empty.float(), atol=1e-3)   # hidden == cached context removed
+    assert not torch.allclose(v_hide.float(), v_none.float(), atol=1e-3)
+    assert torch.allclose(v_mix[0].float(), v_hide[0].float(), atol=1e-3)
+    assert torch.allclose(v_mix[1].float(), v_none[1].float(), atol=1e-3)
+
+
+def test_hide_context_gradients_are_finite():
+    m, c = tiny(risk=False), ctx()
+    with torch.no_grad(), AC:
+        x, cache, nact, tau = partial(m, c, 6, risk=False)
+    m.train()
+    xt, tt, tgt = tactile_training_pair(c['noise'] * 0, c['noise'], torch.full((B,), .5), Handover(6))
+    for h in (torch.tensor([True, True]), torch.tensor([True, False])):
+        m.zero_grad()
+        with AC:
+            v = m.tactile_flow_train_step(cache, c['pos'], nact, xt, tt, hide_context=h, **tac_kw(c, risk=False))
+        F.mse_loss(v.float(), tgt.float()).backward()
+        g = [p.grad for n, p in m.named_parameters() if p.grad is not None and '_tactile' in n]
+        assert g and all(torch.isfinite(x).all() for x in g)
+    m.eval()
+
+
+def test_context_schedule_risk_weighting_and_checks():
+    from types import SimpleNamespace
+    from midtrain import tactile_context_schedule, tactile_context_hide_prob, validate_context_curriculum
+    a = SimpleNamespace(tactile_context_curriculum='linear', tactile_context_keep_start=0.,
+                        tactile_context_ramp_end=.75, tactile_context_risk_weighted=0, tactile_context_risk_scale=0.)
+    assert [tactile_context_schedule(a, p) for p in (0., .375, .75, .9)] == [0., .5, 1., 1.]
+    assert tactile_context_schedule(SimpleNamespace(tactile_context_curriculum='none'), .1) is None
+    assert tactile_context_schedule(a, None) is None
+    assert torch.equal(tactile_context_hide_prob(a, .375, {}, 3, 'cpu'), torch.full((3,), .5))
+    assert torch.equal(tactile_context_hide_prob(a, .9, {}, 2, 'cpu'), torch.zeros(2))
+    a.tactile_context_risk_weighted, a.tactile_context_risk_scale = 1, .2
+    batch = {'risk_F': torch.tensor([0., .1, .2, .5, .5]), 'risk_F_valid': torch.tensor([True, True, True, True, False])}
+    assert torch.allclose(tactile_context_hide_prob(a, .375, batch, 5, 'cpu'), torch.tensor([0., .25, .5, .5, 0.]))
+    with pytest.raises(ValueError):
+        tactile_context_hide_prob(a, .375, {}, 5, 'cpu')                # risk-weighted needs r_F
+    stats = REPO / 'docs' / 'taptic_ours' / 'risk_stats.json'
+    b = SimpleNamespace(tactile_context_curriculum='linear', tactile_context_keep_start=0., tactile_context_ramp_end=.75,
+                        tactile_context_risk_weighted=1, tactile_context_risk_scale=0., risk_stats=str(stats))
+    validate_context_curriculum(b)
+    import json
+    assert b.tactile_context_risk_scale == float(json.loads(stats.read_text())['gate_thresholds'][1])
+    for bad in (dict(risk_stats=''), dict(tactile_context_ramp_end=0.), dict(tactile_context_keep_start=1.5),
+                dict(tactile_context_curriculum='none')):
+        with pytest.raises(ValueError):
+            validate_context_curriculum(SimpleNamespace(**{**vars(b), 'tactile_context_risk_scale': 0., **bad}))
+    validate_context_curriculum(SimpleNamespace(tactile_context_curriculum='none', tactile_context_risk_weighted=0))

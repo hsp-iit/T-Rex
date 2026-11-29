@@ -155,8 +155,34 @@ def _risk_inputs(raw_model, batch, tag):
     return batch[f'risk_{tag}'], batch[f'risk_{tag}_valid']
 
 
+def tactile_context_schedule(args, progress):
+    """Context curriculum (FACTR follow-up, 26 Nov): probability g(progress) that a training sample's Tactile
+    expert KEEPS its cached [latent | action] context, or None when off. Linear from --tactile_context_keep_start
+    at progress 0 to 1 at --tactile_context_ramp_end, then 1."""
+    if getattr(args, 'tactile_context_curriculum', 'none') == 'none' or progress is None:
+        return None
+    g0, end = float(args.tactile_context_keep_start), float(args.tactile_context_ramp_end)
+    return 1. if progress >= end else g0 + (1. - g0) * max(0., progress) / end
+
+
+def tactile_context_hide_prob(args, progress, batch, B, device):
+    """Per-sample probability [B] that the cached context is hidden (training only), or None. Uniform: 1 - g.
+    Risk-weighted: (1 - g) * clip(r_F / scale, 0, 1) (scale = --tactile_context_risk_scale, resolved to the risk
+    statistics' high gate threshold); samples without a valid r_F keep their context."""
+    g = tactile_context_schedule(args, progress)
+    if g is None:
+        return None
+    if not int(getattr(args, 'tactile_context_risk_weighted', 0) or 0):
+        return torch.full((B,), 1. - g, device=device)
+    r, v = batch.get('risk_F'), batch.get('risk_F_valid')
+    if r is None or v is None:
+        raise ValueError('risk-weighted context curriculum needs r_F in the batch (--risk_stats)')
+    s_ = (r.to(device).float() / float(args.tactile_context_risk_scale)).clamp(0., 1.) * v.to(device).float()
+    return (1. - g) * s_
+
+
 def cascaded_losses(model, raw_model, batch, args, handover, *, is_stage1, use_flare, K,
-                    training, merge_default=2):
+                    training, merge_default=2, progress=None):
     """Action loss (single grad forward, tau ~ full [0,1]) + tactile loss at
     tau in (0, tau_split] from a no-grad Action handover cache. Shared by the
     training and validation loops; statement and RNG order are the original
@@ -343,11 +369,16 @@ def cascaded_losses(model, raw_model, batch, args, handover, *, is_stage1, use_f
         # Restituisce la velocità predetta dal Tactile Expert nel punto di flow campionato.
         # L'aggiornamento con Eulero si farà durante l'inferenza, nella funzione tactile_flow_continue
         head = getattr(raw_model, 'risk_future_head', False)
+        # Context curriculum (training only, --tactile_context_curriculum; off = no draw, call unchanged).
+        ph = tactile_context_hide_prob(args, progress, batch, B, x_tau.device) if training else None
+        hide = (torch.rand(B, device=x_tau.device) < ph) if ph is not None else None
+        res['context_hidden_frac'] = float(hide.float().mean()) if hide is not None else None
         out_t = raw_model.tactile_flow_train_step(
             cached_kv=cached_kv, latent_position_ids=pos_ids, n_action_in_cache=n_action_in_cache,
             x_tau=x_tau, tau=tau_t, flow_time_precision=args.flow_time_precision,
             tactile_f6=tac_f6_in, tactile_deform=tac_def_in, tactile_codes=tac_codes_in,
-            tactile_f6_history=tac_hist_in, risk=risk_F, risk_valid=risk_F_valid, return_hidden=head)
+            tactile_f6_history=tac_hist_in, risk=risk_F, risk_valid=risk_F_valid, return_hidden=head,
+            **({'hide_context': hide} if hide is not None else {}))
         v_pred_r = out_t[0] if head else out_t
         if head:
             # Future risk from the Tactile expert's chunk tokens (aux loss, trains the tactile path).
@@ -1522,8 +1553,20 @@ def load_resume_state(accelerator, args, lr_scheduler, fingerprint):
     bad = {k: (saved.get(k), v) for k, v in fingerprint.items() if saved.get(k) != v}
     if bad:
         raise ValueError(f"[resume] saved state {d} does not match this run (saved, now): {bad}")
-    accelerator.load_state(d)
-    lr_scheduler.load_state_dict(torch.load(os.path.join(d, "lr_scheduler.pt"), map_location="cpu"))
+    # The DeepSpeed optimizer partitions hold DeepSpeed objects (e.g. its loss scaler) that the default
+    # weights_only torch.load (torch >= 2.6) refuses. These files are written by this trainer, so DeepSpeed's
+    # loads (no explicit weights_only) run with full unpickling for the duration of this call only.
+    prev = os.environ.get("TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD")
+    os.environ["TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD"] = "1"
+    try:
+        accelerator.load_state(d)
+        lr_scheduler.load_state_dict(torch.load(os.path.join(d, "lr_scheduler.pt"), map_location="cpu",
+                                                weights_only=False))
+    finally:
+        if prev is None:
+            os.environ.pop("TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD", None)
+        else:
+            os.environ["TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD"] = prev
     accelerator.print(f"[resume] restored {d}: epoch {prog['epoch']}, global_step {prog['global_step']}, "
                       f"{prog['batches_done_in_epoch']} batches of that epoch done (saved {prog.get('saved_at')})")
     return prog
@@ -1567,6 +1610,11 @@ def save_checkpoint(model, processor, accelerator, args, epoch, global_step, sta
                     "tactile_event_labels": list(getattr(args, "tactile_event_labels", [])),
                     "tactile_event_jump_quantile": float(getattr(args, "tactile_event_jump_quantile", .97)),
                     "tactile_event_normalize": int(getattr(args, "tactile_event_normalize", 1)),
+                    "tactile_context_curriculum": str(getattr(args, "tactile_context_curriculum", "none")),
+                    "tactile_context_keep_start": float(getattr(args, "tactile_context_keep_start", 0.)),
+                    "tactile_context_ramp_end": float(getattr(args, "tactile_context_ramp_end", .75)),
+                    "tactile_context_risk_weighted": int(getattr(args, "tactile_context_risk_weighted", 0)),
+                    "tactile_context_risk_scale": float(getattr(args, "tactile_context_risk_scale", 0.)),
                     "taptic_exclude_sources": list(getattr(args, "taptic_exclude_sources", [])),
                     "taptic_vqvae_source_identity": getattr(args, "taptic_vqvae_source_identity", ""),
                     "tactile_async_touch": int(getattr(args, "tactile_async_touch", 0)),
@@ -1719,9 +1767,33 @@ def run_validation(model, val_dataloader, accelerator, args,
     return out
 
 
+def validate_context_curriculum(args):
+    """Checks the context-curriculum options and resolves the risk scale (recorded in training_args)."""
+    cur = getattr(args, 'tactile_context_curriculum', 'none')
+    rw = int(getattr(args, 'tactile_context_risk_weighted', 0) or 0)
+    if cur == 'none':
+        if rw:
+            raise ValueError('--tactile_context_risk_weighted 1 needs --tactile_context_curriculum linear')
+        return
+    if not 0. <= float(args.tactile_context_keep_start) <= 1.:
+        raise ValueError('--tactile_context_keep_start must be in [0, 1]')
+    if not 0. < float(args.tactile_context_ramp_end) <= 1.:
+        raise ValueError('--tactile_context_ramp_end must be in (0, 1]')
+    if rw:
+        if not getattr(args, 'risk_stats', ''):
+            raise ValueError('--tactile_context_risk_weighted 1 needs --risk_stats (r_F of each sample)')
+        if float(getattr(args, 'tactile_context_risk_scale', 0.) or 0.) <= 0.:
+            from taptic.risk import RiskStats
+            gates = RiskStats.load(args.risk_stats).gate_thresholds
+            if gates is None:
+                raise ValueError('risk statistics carry no gate thresholds: pass --tactile_context_risk_scale')
+            args.tactile_context_risk_scale = float(gates[1])
+
+
 def train(args):
     validate_split_config(args)
     validate_variant(args)
+    validate_context_curriculum(args)
     if getattr(args, "data_format", "json") == "taptic":
         from qwen_vla.taptic_dataset import validate_config
         validate_config(args)
@@ -2000,6 +2072,12 @@ def train(args):
     accelerator.print(
         f"[Midtrain] world_size={world_size}, samples_per_rank={samples_per_rank}, "
         f"steps_per_epoch={steps_per_epoch}, total_steps={num_training_steps}")
+    if getattr(args, 'tactile_context_curriculum', 'none') != 'none':
+        accelerator.print(
+            f"[context curriculum] {args.tactile_context_curriculum}: keep probability {args.tactile_context_keep_start} -> 1 "
+            f"at {args.tactile_context_ramp_end:.0%} of {steps_per_epoch * args.n_epochs} micro-steps; risk-weighted="
+            f"{int(args.tactile_context_risk_weighted)}"
+            + (f" (scale r_F {args.tactile_context_risk_scale:.4f})" if int(args.tactile_context_risk_weighted) else ''))
 
     lr_scheduler = get_cosine_schedule_with_warmup(
         optimizer,
@@ -2076,7 +2154,8 @@ def train(args):
             res = cascaded_losses(
                 model, raw_model, batch, args, handover, is_stage1=is_stage1, use_flare=use_flare,
                 K=K, training=True,
-                merge_default=getattr(processor.image_processor, "merge_size", 2))
+                merge_default=getattr(processor.image_processor, "merge_size", 2),
+                progress=global_step / max(1, steps_per_epoch * args.n_epochs))
             loss_act, loss_tac = res['loss_act'], res['loss_tac']
             outputs, hidden = res['outputs'], res['hidden']
             L_slow, B = res['L_slow'], res['B']
@@ -2215,6 +2294,11 @@ def train(args):
                         log_dict["tactile/force_contact_frac"] = res['force_contact_frac']
                     if res.get('touch_event_frac') is not None:
                         log_dict["tactile/touch_event_frac"] = res['touch_event_frac']
+                    if res.get('context_hidden_frac') is not None:
+                        log_dict["tactile/context_hidden_frac"] = res['context_hidden_frac']
+                        if global_step < 2 * accelerator.gradient_accumulation_steps or global_step % 1000 < accelerator.gradient_accumulation_steps:
+                            accelerator.print(f"[context curriculum] micro-step {global_step}: context hidden for "
+                                              f"{res['context_hidden_frac']:.3f} of the batch")
                     if torch.is_tensor(loss_tac):
                         log_dict["tactile/loss_weighted"] = float(loss_tac.detach())
                     for k in ('head', 'probe'):
@@ -2414,6 +2498,21 @@ if __name__ == "__main__":
                              "over 0.2 s during contact, training episodes only.")
     parser.add_argument("--tactile_event_normalize", type=int, default=1,
                         help="1: rescale the per-sample event weights to mean 1 in each batch.")
+    parser.add_argument("--tactile_context_curriculum", choices=("none", "linear"), default="none",
+                        help="Training only (FACTR follow-up): each sample's Tactile expert keeps its whole cached "
+                             "[latent | action] context with probability g, otherwise the context is hidden (its "
+                             "queries see only its own tokens); g linear from --tactile_context_keep_start to 1 at "
+                             "--tactile_context_ramp_end of training. Inference and validation always use the full "
+                             "context. none = baseline.")
+    parser.add_argument("--tactile_context_keep_start", type=float, default=0.,
+                        help="Probability of keeping the context at the start of training (0 = always hidden).")
+    parser.add_argument("--tactile_context_ramp_end", type=float, default=0.75,
+                        help="Fraction of training at which the context weight reaches 1 (then 1 until the end).")
+    parser.add_argument("--tactile_context_risk_weighted", type=int, default=0,
+                        help="1: hide the context with probability (1 - g) clip(r_F / scale, 0, 1) (contact risk r_F "
+                             "of each sample); needs --risk_stats (no risk tokens needed).")
+    parser.add_argument("--tactile_context_risk_scale", type=float, default=0.,
+                        help="r_F giving the full curriculum; 0 = the risk statistics' high gate threshold.")
     parser.add_argument("--taptic_exclude_sources", nargs="*", default=[],
                         help="Dataset variant: drop every episode whose source_repo is listed (e.g. "
                              "TAPTIC/unscrew_the_bottle in the derived dataset with the re-collected unscrew). "
