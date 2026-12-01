@@ -575,6 +575,43 @@ second candidate: 12-epoch post-train 6945 (save every 2 epochs) + eval 6946. Ch
 touch validity 100%, caption auto-read, 0.26 s/decision. README filled.
 12-epoch candidate (6945/6946): 19.3 mm vs 17.9 (paired +1.4 +- 0.3, 9/10 episodes worse), rot +0.2 deg, fingers =;
 sampling spread 5.9 vs 3.0 mm; touch off +0.12 mm. Decision: 60-epoch primary, 12-epoch fallback.
+Delivery 29 Nov: branch gcaddeo/taptic-piggybank (worktrees/trex-vq2; 7d82423 training code, 68bcad8 data tool,
+6204762 deploy wrapper `scripts/taptic/deploy/taptic_policy.py` + self-test + guide `docs/TAPTIC_PIGGYBANK_ROBOT_TEST.md`);
+bundle deliver/taptic_piggybank_20261129 (self-test PASS on L40S, H200 1.0 mm, fresh environment).
+6a6c5ba: deploy/taptic_piggybank_20261129/ in the repository = the bundle without model.pt (sent separately, git-ignored).
+
+1 Dec disk space (USER go): two guarded deletions (`jobs/storage/delete_trex.sbatch`, lists in `jobs/storage/lists/`) freed 644.9 G: old experiments, in-between checkpoints and caches (job 7508, 613.7 G) and the piggybank-from-T1/T2 epoch-50/55 checkpoints (job 7642, 31.2 G). T-Rex now 161 G; kept: T1 (epochs 6/8/10), T2, T3, T4, IGV, the five post-trains (incl. the 12-epoch piggybank fallback), the delivery bundle + archive, data, pretrain init.
+
+30 Nov RESULT piggybank post-trains from the final bases: from T1 17.03 mm, from T2 16.92 mm vs Saturday's delivered model (from IGV) 17.88 mm on the same 10 held-out recordings (paired: -0.85 [-1.54,-0.26] / -0.96 [-1.44,-0.49]; T1 = T2). The final bases start worse zero-shot (36.2 vs 30.8 mm) but end ~5% better. Touch use ~0 in all three. Eval trap: a model whose touch encoder is named v3 needs `--risk_stats risk_stats_v3.json` (the default v1 file is refused).
+
+30 Nov (USER): post-train on `TAPTIC/grasp_plastic_glasses` (haptic-glove recordings) from **T1** (the ON base; the no-haptic T4 is never mixed with haptic data). Data = ON v3 unchanged + the recordings as the new task `grasp_plastic_glasses` (caption = the recording's own instruction), built by `jobs/data/build_glasses.sbatch` with gates: no recording identical to an ON v3 episode (`jobs/data/recording_overlap_check.py`), touch present (glove valid >= 90%, ~76 Hz). Same recipe as the piggybank post-trains (60 epochs, T1 bounds vs fresh stats by the >1% clipping rule, encoder vq2_v3); the build submits the post-train and both evaluations only if every gate passes (download 7417 / build 7418 cancelled while waiting for a CPU slot; rerun on L40S: download 7423, build 7424). Result: 100 recordings (12 s median), caption "Gently grasp the plastic glass and move it to the target spot.", no overlap with ON v3, glove valid 99.5%; T1 bounds clip 1.26% vs fresh 1.40% -> T1 bounds kept. Post-train 7425 (60 epochs, checkpoint-59-4320 = 38% of the piggybank's 11340 steps), zero-shot eval 7426, post-trained eval 7427. RESULT (held-out 10 recordings): 42.6 -> 22.6 mm (-47%; piggybank from IGV -42%). Touch use 0.68 mm before -> 0.09 mm after: as with the piggybank, post-training on ~90 demos removes the touch use the base had.
+
+30 Nov (USER): piggybank post-trains from the final bases T1 (7396) and T2 (7399), same recipe, `VQVAE_CKPT=vq2_v3`
+(the launcher's encoder is now overridable), T2 without its curriculum; evals zero-shot 7397 / 7400, post-trained
+7398 / 7401 (`eval/offline/{T1,T2}_zeroshot_piggybank-*`, `PT_piggybank_from{T1,T2}_final-*`).
+
+## Final datasets and final trainings (29 Nov, USER)
+
+Final midtrain data: HF `mfincato/taptic_trex_style_midtrain_v1` v3 (25bb075, feedback on, 993 episodes, real touch on
+all 10 tasks: fruit / cylinder / unscrew re-recorded, new `screw_light_bulb`) and `NOHAPTIC/nohaptic_trex_style_midtrain_v1`
+v2 (37416e2, feedback off, 931). Local copies `data/taptic_trex_style_midtrain_v1-hfv3`, `data/nohaptic_trex_style_midtrain_v1-hfv2`
+(all earlier runs used the older versions). Launcher presets (`jobs/midtrain_touch.sbatch`): `DATA=v3` (all on),
+`v3m` / `off2m` (equal-count training subsets, step C; `jobs/final/make_matched_subsets.py`: whole recordings of the
+larger side dropped per task, seed 42, held-out untouched, derived datasets keep parent episode indices), `VQ=vq2v3`
+(Marta's VQ2 settings retrained on v3, `jobs/final/train_vq2_v3.sbatch`, gated by `jobs/final/vq_skill.py`). Force /
+event task lists = 5 force tasks + `screw_light_bulb`, names checked by `jobs/final/final_dataset_check.py` (on: unscrew
+is `unscrew_the_bottle_fs65`). Runs: T1 base (C2 recipe) 7025, T2 + context curriculum 7026, T3 on-matched 7027, T4
+off-matched 7028; smoke 7024, gated releaser 7029.
+
+RESULTS (30 Nov; evals 7044-7049, paired comparison `jobs/final/paired_final.py` job 7358 ->
+`eval/final/paired_final-7358.json`; split 0.4, final ON held-out set unless noted, 95% episode bootstrap):
+T1 26.09 mm, touch use (zeroed - real) +0.09 [+0.04, +0.15]. T2 - T1 = -0.17 [-0.71, +0.43] (tie); without the
+vision context 30.4 vs 71.0 mm; all cameras blocked 48.1 vs 49.5; touch use 0.13 vs 0.09. Step C: own held-out set
+wins both ways, ON val T4 - T3 = +7.05 [+4.55, +9.90], OFF val T3 - T4 = +6.12 [+4.45, +7.85]; fingers +4.9 / +5.1 deg;
+gap as large on plain grasps as on force tasks -> feedback effect not separable offline (robot test). Touch use T3
+0.16 vs T4 0.12 (at touch moments 0.23 vs 0.12, overlapping). T3 - T1 = +0.55 [-0.24, +1.59], pipette +6.2 (fewer
+pipette demos). NOTE: `jobs/eval/event_window.py` and the stress test keep the old 5 force-task names (their force
+rows = 4 of the 6 final force tasks); `paired_final.py` has all 6.
 
 ## Changelog
 
