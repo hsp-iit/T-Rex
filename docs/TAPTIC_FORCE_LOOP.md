@@ -16,8 +16,10 @@ and shrinks while it presses more. Out of contact the offset goes back to 0, so 
 the policy's. In control terms it is a damper-only admittance (an integral force loop through the position loop)
 around the policy's moving joint reference, with limits on size and speed.
 
-Only models trained with force targets can drive it. Today: `2026-12-03_card_haptic_forcetargets`. With the loop
-off, the same model is a normal position policy (the force output is ignored).
+Only models trained with force targets can drive it. Today: `<date>_piggybank_haptic_forcetargets` in
+`deliver/robot_models/` (piggybank, haptic demonstrations with the coin always visible; folder written on the night of
+2 Dec). The card force model was cancelled while the card task is re-recorded. With the loop off, the same model is a
+normal position policy (the force output is ignored).
 
 ## 2. Code
 
@@ -27,15 +29,15 @@ sys.path.insert(0, '<repo>'); sys.path.insert(0, '<repo>/scripts/taptic/deploy')
 from taptic_policy import TapticPolicy
 from taptic.force_targets import ForceLoop, ForceLoopConfig, summarize_log
 
-D = '/path/to/2026-12-03_card_haptic_forcetargets'
+D = '/path/to/<date>_piggybank_haptic_forcetargets'
 pol = TapticPolicy(f'{D}/checkpoint', vqvae=f'{D}/touch_encoder/vq2_v3_k64x2_delta.pt',
                    model_path='Qwen3-VL-2B-Instruct', caption=CAPTION)
-cfg = ForceLoopConfig(                       # starting values for the card, section 5
+cfg = ForceLoopConfig(                       # starting values for the piggybank, section 3
     gain=(0.008, 0.018, 0., 0., 0.),         # rad per (count x s); 0 everywhere = shadow mode
     enabled=(True, True, False, False, False),
-    target_cap=(47., 99., 1., 1., 1.),       # the task's training q99 force per finger
+    target_cap=(83., 114., 1., 1., 1.),      # the model's training q99 force per finger (its stats file)
     max_offset=np.radians(5.), max_rate=np.radians(20.),
-    deadband=1., leak=0., safety_force=200.)
+    deadband=1., leak=0., safety_force=250.)
 loop = ForceLoop(cfg)
 
 pol.reset(); loop.reset()                    # every trial
@@ -64,22 +66,26 @@ loop.save_log(f'trial_{n:02d}.npz'); print(summarize_log(loop.log))
 
 ## 3. Settings
 
-| setting | meaning | card start | glass start |
+| setting | meaning | piggybank start (the force model) | card / glass (reference, no model yet) |
 |---|---|---|---|
-| `gain` | how fast the offset moves per count of force error (rad per count-second), per finger | thumb 0.008, index 0.018 | thumb 0.008, index 0.018 |
+| `gain` | how fast the offset moves per count of force error (rad per count-second), per finger | thumb 0.008, index 0.018 | same |
 | `enabled` | which fingers the loop acts on | thumb, index | thumb, index |
-| `target_cap` | upper limit on F* (training q99 per finger) | 47, 99, -, -, - | 23, 99, 13, 25, 14 |
+| `target_cap` | upper limit on F* (the model's training q99 per finger, `checkpoint/stats_data.json` force block) | 83, 114, -, -, - | card 47, 99; glass 23, 99, 13, 25, 14 |
 | `max_offset` | largest offset per finger | 5° (8-10° if the index lacks authority, section 5) | 5° |
 | `max_rate` | fastest offset change (also the return to 0) | 20°/s | 20°/s |
 | `deadband` | force error ignored (counts) | 1 | 1 |
 | `leak` | offset decay in contact (1/s), against slow drift | 0 | 0 |
-| `safety_force` | any finger above: all offsets back to 0 | 200 | 150 |
+| `safety_force` | any finger above: all offsets back to 0 | 250 | card 200, glass 150 |
 | `flexion_joints`, `sign` | joints moved per finger, +1 = closes | thumb rota 1-2, index rota 1-2, others link 1-2; **check, section 4 step 0** | same |
 
-Where the starting values come from (training recordings, feedback-on, SDK counts; `eval/force/loop_numbers-7923`):
+Where the starting values come from (training recordings, feedback-on, SDK counts; `eval/force/loop_numbers_pigg-7978`,
+`eval/force/loop_numbers-7923`):
 
 | task | finger | share of frames in contact | in contact median / q90 / q99 | contact time per recording |
 |---|---|---|---|---|
+| **piggybank** | thumb | 30% | 31 / 58 / 163 | 9 s |
+| **piggybank** | index | 37% | 38 / 89 / 132 | 11 s |
+| **piggybank** | middle, ring, little | 0% | - | 0 s |
 | card | thumb | 19% | 6 / 34 / 81 | 5 s |
 | card | index | 50% | 13 / 36 / 123 | 16 s |
 | card | middle, ring, little | < 1% | - | 0 s |
@@ -87,10 +93,12 @@ Where the starting values come from (training recordings, feedback-on, SDK count
 | glass | index | 22% | 15 / 71 / 119 | 3 s |
 | glass | middle, ring, little | 4-5% | 10-17 (median) | 0 s |
 
-- Only thumb and index carry force in these two tasks: enable those two. The other fingers stay on the policy.
+- Only thumb and index carry force in all three tasks: enable those two. The other fingers stay on the policy.
+- The coin is pinched much harder than the card (median 31-38 vs 6-13 counts), so expect larger force errors in
+  absolute counts; the gain is per count, so start with the same gains and let the bench (step 2-3) decide.
 - The sensor reads exactly 0 with the hand in the air (all recordings), so a 1-count deadband is enough.
-- Without glove feedback the operators pressed 3-4 times harder on the card (thumb median 34, index 50): the haptic
-  model's targets are gentle by design.
+- Without glove feedback the operators pressed harder: card 3-4 times (thumb median 34, index 50), piggybank index 1.8
+  times (66 vs 38; thumb 37 vs 31; older no-haptic recordings). The haptic model's targets are gentle by design.
 - The force changes fast during contact (p90 65-85 counts/s at 10 Hz): the loop does not chase those transients
   (the policy's own motion does); it corrects the steady pressing level.
 
@@ -114,7 +122,7 @@ policy's, and the log records F* against the measured force. `summarize_log` the
 from its own targets. If the mean |F* - F| is under ~3 counts on thumb and index, the loop has little to correct on
 this task. Send these logs back; they are useful on their own.
 
-**Step 2: stiffness (bench).** Hold the card (or glass) in a fixed grasp, finger in contact, steady force. Step one
+**Step 2: stiffness (bench).** Hold the coin in a fixed pinch (or the card / glass), finger in contact, steady force. Step one
 finger's offset by +2°, wait ~1 s, read the force before and after:
 `S = stiffness_from_step(radians(2), F_before, F_after)`, then `gain = suggest_gain(S, tau=0.5)`. Repeat 2-3 times
 per finger and take the median. Very different values from the offline ones (above) are expected: use the measured one.
