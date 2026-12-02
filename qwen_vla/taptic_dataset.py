@@ -302,6 +302,8 @@ class TRexTapticDataset(torch.utils.data.Dataset):
         if self.vision_degrade_on:
             vdeg.validate(config)
         self._vd_progress = torch.zeros(1, dtype=torch.float64).share_memory_() if self.vision_degrade_on else None
+        # Wrist camera off (USER 2 Dec, touch paper): every split, so validation / offline evaluation see what training saw.
+        self.no_wrist = bool(int(getattr(config, 'taptic_no_wrist', 0) or 0))
         self._cache_key = None
         self._video = VideoReader()
         self._set_split(split)
@@ -671,6 +673,8 @@ class TRexTapticDataset(torch.utils.data.Dataset):
                 if hit:
                     head, fast, _, _ = vdeg.degrade_sample(head, fast, rng, cam_prob)
                 vd_flags.append((hit, bool(x['near_contact'])))
+            if self.no_wrist:
+                fast = [np.zeros_like(np.asarray(f)) for f in fast]
             imgs = [self._pil(head)] + [self._pil(f) for f in fast]
             content = ([{"type": "image"}, {"type": "text", "text": x["language"]}]
                        + [{"type": "image"} for _ in x["fast"]])

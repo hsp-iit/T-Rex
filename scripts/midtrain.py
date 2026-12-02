@@ -1647,6 +1647,7 @@ def save_checkpoint(model, processor, accelerator, args, epoch, global_step, sta
                     "taptic_vqvae_source_identity": getattr(args, "taptic_vqvae_source_identity", ""),
                     "tactile_async_touch": int(getattr(args, "tactile_async_touch", 0)),
                     "taptic_force_targets": int(getattr(args, "taptic_force_targets", 0) or 0),
+                    "taptic_no_wrist": int(getattr(args, "taptic_no_wrist", 0) or 0),
                     "vision_degrade": {k: getattr(args, k, None) for k in (
                         "vision_degrade", "vision_degrade_start", "vision_degrade_floor", "vision_degrade_ramp_end",
                         "vision_degrade_other", "vision_degrade_cam_prob")},
@@ -1914,6 +1915,11 @@ def train(args):
         accelerator.print(f"[vision] degradation at contact ON: p {args.vision_degrade_start} -> floor "
                           f"{args.vision_degrade_floor} at {args.vision_degrade_ramp_end} of training, x{args.vision_degrade_other} "
                           f"away from contact, camera prob {args.vision_degrade_cam_prob} (taptic/vision_degrade.py)")
+
+    if int(getattr(args, 'taptic_no_wrist', 0) or 0):
+        if args.data_format != 'taptic':
+            raise ValueError('--taptic_no_wrist needs --data_format taptic')
+        accelerator.print("[wrist] wrist camera OFF: the wrist image is black in every sample (scene camera only)")
 
     # Creazione del modello VLA che verrà chiamato
     # Sta soltanto costruendo la struttura dei moduli e caricando i pesi di partenza.
@@ -2610,6 +2616,10 @@ if __name__ == "__main__":
                              "repeats the last recorded action and the FLARE frame is the last frame (edge padding as "
                              "upstream T-Rex). 0 = a sample needs its whole future window (the last 3.2 s of every "
                              "recording are never a current frame).")
+    parser.add_argument("--taptic_no_wrist", type=int, default=0,
+                        help="1 (USER 2 Dec, touch paper): the wrist camera image is replaced by black in every "
+                             "sample (train and validation; the offline evaluation and the robot wrapper read the flag "
+                             "from training_args.json and do the same). Scene camera and FLARE frames unchanged. 0 = both cameras.")
     parser.add_argument("--taptic_keep_pauses", type=int, default=0,
                         help="1 (USER 1 Dec): use the saved frames as they are across teleoperation pauses (capture-"
                              "clock jumps > 150 ms), dropping the still frames right after each resume; touch still read "

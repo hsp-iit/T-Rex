@@ -153,6 +153,13 @@ case "${VISION_DEGRADE}" in
                         --vision_degrade_other "${VISION_DEGRADE_OTHER:-0.25}" --vision_degrade_cam_prob "${VISION_DEGRADE_CAM_PROB:-0.7}") ;;
   *) echo "VISION_DEGRADE must be none or contact" >&2; exit 2 ;;
 esac
+# Wrist camera off (USER 2 Dec, touch paper): TAPTIC_NO_WRIST=1 blacks out the wrist image in every sample.
+TAPTIC_NO_WRIST=${TAPTIC_NO_WRIST:-0}
+case "${TAPTIC_NO_WRIST}" in
+  0) ;;
+  1) TOUCH_ARGS+=(--taptic_no_wrist 1) ;;
+  *) echo "TAPTIC_NO_WRIST must be 0 or 1" >&2; exit 2 ;;
+esac
 EXPERIMENT_NAME=${EXPERIMENT_NAME:-trex_midtrain_taptic_${VARIANT}}
 RUN_NAME=${RUN_NAME:-${EXPERIMENT_NAME}_$(date +%m%d_%H%M)}
 

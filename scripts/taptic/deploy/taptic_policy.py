@@ -71,7 +71,8 @@ SELFTEST_LIMITS = {'pos_mm_mean': 2.0, 'pos_mm_max': 8.0, 'rot_deg_mean': 0.5, '
 
 
 class TapticPolicy:
-    def __init__(self, ckpt, vqvae, model_path, caption=None, code_dir=None, risk_stats=None, device='cuda'):
+    def __init__(self, ckpt, vqvae, model_path, caption=None, code_dir=None, risk_stats=None, device='cuda',
+                 touch_off=False):
         """ckpt: checkpoint directory (model.pt, training_args.json, stats_data.json); vqvae: the touch encoder
         file the checkpoint was trained with; model_path: the Qwen3-VL-2B-Instruct folder (config, tokenizer,
         processor; its weights are replaced by model.pt); caption: the task instruction used in training (read from
@@ -96,6 +97,11 @@ class TapticPolicy:
         self.torch, self._flare_pos, self._split = torch, extend_position_ids_for_flare, split_slow_fast_embeds
         self._denorm, self._reconstruct = denormalize, reconstruct_chunk
         ta = json.loads((ck / 'training_args.json').read_text())
+        # 2 Dec (touch paper): wrist-camera-off checkpoints get a black wrist image whatever the robot sends;
+        # touch_off=True feeds the zero touch inputs of training (= missing touch) at every decision: on-robot touch
+        # ablation, also switchable per trial (pol.touch_off = True / False)
+        self.no_wrist = bool(int(ta.get('taptic_no_wrist', 0) or 0))
+        self.touch_off = bool(touch_off)
         stats_block = json.loads((ck / 'stats_data.json').read_text())['taptic']
         self.action_stats = stats_block['action']
         arch = ta.get('architecture') or {}
@@ -179,6 +185,8 @@ class TapticPolicy:
         torch, m, dev = self.torch, self.model, self.dev
         t0 = time.perf_counter()
         fast_ns = int(slow_ns if fast_ns is None else fast_ns)
+        if self.no_wrist:
+            wrist_rgb = np.zeros_like(np.asarray(wrist_rgb, np.uint8))
         imgs = [PIL.Image.fromarray(np.asarray(x, np.uint8)).resize((384, 288), PIL.Image.Resampling.LANCZOS)
                 for x in (left_rgb, wrist_rgb)]
         content = [{"type": "image"}, {"type": "text", "text": self.caption}, {"type": "image"}]
@@ -209,7 +217,7 @@ class TapticPolicy:
                                            flow_time_precision='fp32')
             ladder = m.forward_flow_action_ladder(slow, pos, noise, attention_mask=am, fast_embeds=fast)
             rec = self.extractor.at(fast_ns)
-            if rec['force_valid'] and not _zero_touch:
+            if rec['force_valid'] and not (_zero_touch or self.touch_off):
                 hist = np.asarray(rec['force_history'], np.float32)
                 cur = self.force_stats.normalize(hist[-1]).astype(np.float32)
             else:   # the zero inputs of training for missing/stale touch
@@ -224,6 +232,7 @@ class TapticPolicy:
         return {'commands': cmds, 'delta': delta, 'force_targets': force_targets,
                 'slot_ns': int(slow_ns) + 100_000_000 * np.arange(16),
                 'touch_valid': bool(rec['force_valid']), 'touch_samples_in_window': int(rec['force_history_n_real']),
+                'touch_off': self.touch_off, 'wrist_off': self.no_wrist,
                 'latency_ms': (time.perf_counter() - t0) * 1e3}
 
 
