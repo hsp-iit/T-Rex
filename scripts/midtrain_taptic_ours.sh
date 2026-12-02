@@ -160,6 +160,13 @@ case "${TAPTIC_NO_WRIST}" in
   1) TOUCH_ARGS+=(--taptic_no_wrist 1) ;;
   *) echo "TAPTIC_NO_WRIST must be 0 or 1" >&2; exit 2 ;;
 esac
+# Touch input off (USER 2 Dec, touch paper): TAPTIC_NO_TOUCH=1 feeds the missing-touch zeros in every sample.
+TAPTIC_NO_TOUCH=${TAPTIC_NO_TOUCH:-0}
+case "${TAPTIC_NO_TOUCH}" in
+  0) ;;
+  1) TOUCH_ARGS+=(--taptic_no_touch 1) ;;
+  *) echo "TAPTIC_NO_TOUCH must be 0 or 1" >&2; exit 2 ;;
+esac
 EXPERIMENT_NAME=${EXPERIMENT_NAME:-trex_midtrain_taptic_${VARIANT}}
 RUN_NAME=${RUN_NAME:-${EXPERIMENT_NAME}_$(date +%m%d_%H%M)}
 

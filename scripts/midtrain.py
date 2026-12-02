@@ -1648,6 +1648,7 @@ def save_checkpoint(model, processor, accelerator, args, epoch, global_step, sta
                     "tactile_async_touch": int(getattr(args, "tactile_async_touch", 0)),
                     "taptic_force_targets": int(getattr(args, "taptic_force_targets", 0) or 0),
                     "taptic_no_wrist": int(getattr(args, "taptic_no_wrist", 0) or 0),
+                    "taptic_no_touch": int(getattr(args, "taptic_no_touch", 0) or 0),
                     "vision_degrade": {k: getattr(args, k, None) for k in (
                         "vision_degrade", "vision_degrade_start", "vision_degrade_floor", "vision_degrade_ramp_end",
                         "vision_degrade_other", "vision_degrade_cam_prob")},
@@ -1920,6 +1921,11 @@ def train(args):
         if args.data_format != 'taptic':
             raise ValueError('--taptic_no_wrist needs --data_format taptic')
         accelerator.print("[wrist] wrist camera OFF: the wrist image is black in every sample (scene camera only)")
+    if int(getattr(args, 'taptic_no_touch', 0) or 0):
+        if args.data_format != 'taptic':
+            raise ValueError('--taptic_no_touch needs --data_format taptic')
+        accelerator.print("[touch] touch input OFF: the policy gets the zero (missing-touch) touch inputs in every "
+                          "sample; loss masks / contact and event weights still from the recorded touch")
 
     # Creazione del modello VLA che verrà chiamato
     # Sta soltanto costruendo la struttura dei moduli e caricando i pesi di partenza.
@@ -2620,6 +2626,11 @@ if __name__ == "__main__":
                         help="1 (USER 2 Dec, touch paper): the wrist camera image is replaced by black in every "
                              "sample (train and validation; the offline evaluation and the robot wrapper read the flag "
                              "from training_args.json and do the same). Scene camera and FLARE frames unchanged. 0 = both cameras.")
+    parser.add_argument("--taptic_no_touch", type=int, default=0,
+                        help="1 (USER 2 Dec, touch paper): the policy's touch inputs (current force, force history) are "
+                             "the zeros of missing touch in every sample, train and validation (= tactile dropout always "
+                             "on); the offline evaluation and the robot wrapper read the flag from training_args.json "
+                             "and do the same. Loss masks and contact / event weights unchanged. 0 = touch input on.")
     parser.add_argument("--taptic_keep_pauses", type=int, default=0,
                         help="1 (USER 1 Dec): use the saved frames as they are across teleoperation pauses (capture-"
                              "clock jumps > 150 ms), dropping the still frames right after each resume; touch still read "

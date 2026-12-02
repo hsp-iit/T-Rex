@@ -304,6 +304,7 @@ class TRexTapticDataset(torch.utils.data.Dataset):
         self._vd_progress = torch.zeros(1, dtype=torch.float64).share_memory_() if self.vision_degrade_on else None
         # Wrist camera off (USER 2 Dec, touch paper): every split, so validation / offline evaluation see what training saw.
         self.no_wrist = bool(int(getattr(config, 'taptic_no_wrist', 0) or 0))
+        self.no_touch = bool(int(getattr(config, 'taptic_no_touch', 0) or 0))
         self._cache_key = None
         self._video = VideoReader()
         self._set_split(split)
@@ -649,13 +650,19 @@ class TRexTapticDataset(torch.utils.data.Dataset):
         eps_r = torch.randn_like(norm_actions)
 
         norm_tac = torch.from_numpy(np.stack([x["tactile_f6"] for x in batch]))
-        norm_tac_d = norm_tac  # same inference tick; no future tactile leakage
         hist = None
         loss_mask = None
         if self.tactile_input == 'sdk_force':
             loss_mask = torch.tensor([bool(x['force_valid']) for x in batch])
             if self.use_vqvae:
                 hist = torch.from_numpy(np.stack([x['force_history'] for x in batch]))  # [B,W,5,3] raw
+        if self.no_touch:
+            # --taptic_no_touch (USER 2 Dec, touch paper): the policy's touch inputs are the zeros of missing touch
+            # in every sample (= tactile dropout always on = the robot wrapper's touch_off). Loss masks, contact /
+            # event weights and targets still come from the recorded touch, as in the base recipe.
+            norm_tac = torch.zeros_like(norm_tac)
+            hist = torch.zeros_like(hist) if hist is not None else None
+        norm_tac_d = norm_tac  # same inference tick; no future tactile leakage
 
         all_ids, all_pv, all_thw = [], [], []
         # Vision degradation at contact (training split only; FLARE target frames are never corrupted).

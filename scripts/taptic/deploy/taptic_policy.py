@@ -101,6 +101,8 @@ class TapticPolicy:
         # touch_off=True feeds the zero touch inputs of training (= missing touch) at every decision: on-robot touch
         # ablation, also switchable per trial (pol.touch_off = True / False)
         self.no_wrist = bool(int(ta.get('taptic_no_wrist', 0) or 0))
+        # checkpoint trained without touch input (--taptic_no_touch): always the zero touch inputs, whatever touch_off
+        self.no_touch = bool(int(ta.get('taptic_no_touch', 0) or 0))
         self.touch_off = bool(touch_off)
         stats_block = json.loads((ck / 'stats_data.json').read_text())['taptic']
         self.action_stats = stats_block['action']
@@ -217,7 +219,7 @@ class TapticPolicy:
                                            flow_time_precision='fp32')
             ladder = m.forward_flow_action_ladder(slow, pos, noise, attention_mask=am, fast_embeds=fast)
             rec = self.extractor.at(fast_ns)
-            if rec['force_valid'] and not (_zero_touch or self.touch_off):
+            if rec['force_valid'] and not (_zero_touch or self.touch_off or self.no_touch):
                 hist = np.asarray(rec['force_history'], np.float32)
                 cur = self.force_stats.normalize(hist[-1]).astype(np.float32)
             else:   # the zero inputs of training for missing/stale touch
@@ -232,7 +234,8 @@ class TapticPolicy:
         return {'commands': cmds, 'delta': delta, 'force_targets': force_targets,
                 'slot_ns': int(slow_ns) + 100_000_000 * np.arange(16),
                 'touch_valid': bool(rec['force_valid']), 'touch_samples_in_window': int(rec['force_history_n_real']),
-                'touch_off': self.touch_off, 'wrist_off': self.no_wrist,
+                'touch_off': bool(self.touch_off or self.no_touch), 'wrist_off': self.no_wrist,
+                'trained_without_touch': self.no_touch,
                 'latency_ms': (time.perf_counter() - t0) * 1e3}
 
 
