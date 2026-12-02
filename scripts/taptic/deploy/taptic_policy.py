@@ -33,6 +33,19 @@ Output:
   delta     [16, 21]    the model's denormalized chunk (dp, rot6d, 12 joints) relative to the pose at S
   touch_valid           False when the newest force sample is older than 50 ms or the stream broke (gap > 50 ms,
                         counter reset/drop): the model then gets zero touch inputs, as in training
+  force_targets [16, 5] force-target checkpoints only (training_args architecture force_targets = 5,
+                        docs/TAPTIC_FORCE_TARGETS.md): fingertip force magnitude |F| (SDK counts, thumb..little) the
+                        policy wants at each slot; None for the other checkpoints. A robot-side loop tracks it with the
+                        measured force: taptic.force_targets.force_loop_step (integral loop, clip and rate limit) +
+                        apply_force_offsets, at the touch rate (~76 Hz), F* of the current time from target_at():
+                            from taptic.force_targets import ForceLoopConfig, force_loop_step, apply_force_offsets, target_at
+                            cfg = ForceLoopConfig(gain=..., target_cap=<task q99 force>)        # gains set on the robot
+                            off = np.zeros(5)                                                   # per episode
+                            # every touch read (now_ns, measured |F| [5]) while executing out['commands'] slot q:
+                            f_star = target_at(out['force_targets'], out['slot_ns'], now_ns)
+                            off, info = force_loop_step(off, f_star, measured, dt, cfg)
+                            q_cmd = apply_force_offsets(q_policy, off, cfg)                     # 12 XHand joints
+                        With the loop off the policy runs exactly as a position-only policy (clean A/B).
 
 Command line:
   selftest         run the recorded inputs of a self-test file through this installation and compare with the
@@ -73,6 +86,7 @@ class TapticPolicy:
         from taptic.actions import reconstruct_chunk
         from taptic.data import denormalize
         from taptic.risk import OnlineRiskExtractor, RiskConfig, RiskStats
+        from taptic.force_targets import denormalize_chunk, validate_force_stats
         for f in (ck / 'model.pt', ck / 'training_args.json', ck / 'stats_data.json', Path(vqvae),
                   Path(model_path) / 'config.json'):
             if not f.exists():
@@ -80,8 +94,15 @@ class TapticPolicy:
         self.torch, self._flare_pos, self._split = torch, extend_position_ids_for_flare, split_slow_fast_embeds
         self._denorm, self._reconstruct = denormalize, reconstruct_chunk
         ta = json.loads((ck / 'training_args.json').read_text())
-        self.action_stats = json.loads((ck / 'stats_data.json').read_text())['taptic']['action']
+        stats_block = json.loads((ck / 'stats_data.json').read_text())['taptic']
+        self.action_stats = stats_block['action']
         arch = ta.get('architecture') or {}
+        # force targets (docs/TAPTIC_FORCE_TARGETS.md): 5 extra chunk dims with their own normalization
+        self.n_force = int(arch.get('force_targets', 0) or 0)
+        if self.n_force not in (0, 5) or int(ta['action_dim']) != 21 + self.n_force:
+            raise SystemExit(f'unsupported action layout: action_dim {ta["action_dim"]}, force_targets {self.n_force}')
+        self.force_target_stats = validate_force_stats(stats_block, self.action_stats) if self.n_force else None
+        self._denorm_chunk = denormalize_chunk
         if arch.get('risk_tokens', ta.get('use_risk_tokens', 0)) or ta.get('cascaded_split_mode', 'fixed') != 'fixed':
             raise SystemExit('this wrapper covers the vanilla fixed-split architecture only')
         if float(ta.get('tactile_history_span_ms', 0) or 0) > 0:
@@ -104,7 +125,8 @@ class TapticPolicy:
             vqvae_config=ta['vqvae_config'], use_risk_tokens=False,
             risk_n_frequencies=int(ta.get('risk_n_frequencies', 8)),
             risk_future_head=bool(arch.get('risk_future_head', False)),
-            risk_future_probe=bool(arch.get('risk_future_probe', False)))
+            risk_future_probe=bool(arch.get('risk_future_probe', False)),
+            **({'force_targets': self.n_force} if self.n_force else {}))
         m.initialize_vla_weights()
         m.load_tactile_vqvae(blob)
         sd = torch.load(ck / 'model.pt', map_location='cpu')
@@ -148,7 +170,8 @@ class TapticPolicy:
     def act(self, left_rgb, wrist_rgb, ee_pos, ee_rotvec_gd, slow_ns, fast_ns=None, noise=None, seed=None, _batch=1,
             _zero_touch=False, _eval_order=False):
         """One decision. slow_ns / fast_ns must not decrease within an episode. noise: optional [16, 21] start noise
-        of the flow sampler (default: fresh N(0, 1), or seeded with seed). Underscored arguments are diagnostics:
+        of the flow sampler ([16, 26] for a force-target checkpoint; default: fresh N(0, 1), or seeded with seed: the
+        first 21 dims are the same draw as for a position-only checkpoint, the 5 force dims follow). Underscored arguments are diagnostics:
         _batch > 1 runs the same input as a batch (element 0 returned), to compare with batched evaluations."""
         import PIL.Image
         torch, m, dev = self.torch, self.model, self.dev
@@ -175,10 +198,10 @@ class TapticPolicy:
             if K > 0:
                 slow = torch.cat([slow, m.flare_queries.to(device=dev, dtype=slow.dtype).expand(B, -1, -1)], 1)
                 pos = self._flare_pos(pos, K)
+            D = 21 + self.n_force
             if noise is None:
-                gen = torch.Generator().manual_seed(int(seed)) if seed is not None else None
-                noise = torch.randn(16, 21, generator=gen)
-            noise = torch.as_tensor(noise, dtype=torch.float32).reshape(1, 16, 21).repeat(B, 1, 1).to(dev)
+                noise = torch_noise(seed, self.n_force) if seed is not None else torch.randn(16, D)
+            noise = torch.as_tensor(noise, dtype=torch.float32).reshape(1, 16, D).repeat(B, 1, 1).to(dev)
             if _eval_order:   # diagnostic: the offline evaluation runs the vision-only sampler first
                 m.forward_flow_action_full(slow, pos, noise, attention_mask=am, fast_embeds=fast, num_steps=10,
                                            flow_time_precision='fp32')
@@ -192,9 +215,12 @@ class TapticPolicy:
             chunk = m.tactile_flow_continue_from_ladder(
                 ladder, self.split, tactile_f6=torch.from_numpy(cur)[None].repeat(B, 1, 1).to(dev),
                 tactile_f6_history=torch.from_numpy(hist)[None].repeat(B, 1, 1, 1).to(dev))[:1]
-        delta = self._denorm(chunk.float().cpu().numpy()[0], self.action_stats)
+        full = self._denorm_chunk(chunk.float().cpu().numpy()[0], self.action_stats, self.force_target_stats)
+        delta = full[:, :21]
+        force_targets = np.maximum(full[:, 21:], 0.).astype(np.float32) if self.n_force else None
         cmds = self._reconstruct(delta, np.asarray(ee_pos, np.float64), np.asarray(ee_rotvec_gd, np.float64))
-        return {'commands': cmds, 'delta': delta, 'slot_ns': int(slow_ns) + 100_000_000 * np.arange(16),
+        return {'commands': cmds, 'delta': delta, 'force_targets': force_targets,
+                'slot_ns': int(slow_ns) + 100_000_000 * np.arange(16),
                 'touch_valid': bool(rec['force_valid']), 'touch_samples_in_window': int(rec['force_history_n_real']),
                 'latency_ms': (time.perf_counter() - t0) * 1e3}
 
@@ -226,9 +252,11 @@ class _Episode:
                 self.state[t, 34:37], self.state[t, 37:40], int(self.times[t]))
 
 
-def torch_noise(seed):
-    import torch
-    return torch.randn(16, 21, generator=torch.Generator().manual_seed(int(seed)))
+def torch_noise(seed, n_force=0):
+    """Seeded start noise [16, 21 (+5 force dims)]; the first 21 dims do not depend on n_force
+    (taptic.force_targets.seeded_noise, the same rule as jobs/force/offline_eval_force.py)."""
+    from taptic.force_targets import seeded_noise
+    return seeded_noise(seed, n_force)
 
 
 def _pos_rot_fingers(a, b):
@@ -259,7 +287,7 @@ def export_selftest(a):
     out = {k: [] for k in keys}
     for t in frames:
         left, wrist, p, r, s = e.inputs(int(t))
-        noise = torch_noise(a.seed * 1_000_003 + int(a.episode) * 10_007 + int(t))
+        noise = torch_noise(a.seed * 1_000_003 + int(a.episode) * 10_007 + int(t), pol.n_force)
         o = pol.act(left, wrist, p, r, s, noise=noise)
         for k, v in (('left', left), ('wrist', wrist), ('ee_pos', p), ('ee_rotvec_gd', r), ('slow_ns', s),
                      ('noise', noise.numpy()), ('recorded_commands', e.action[t:t + 16])):
@@ -348,7 +376,7 @@ def replay(a):
         for r in rows:
             t = int(fr_all[r])
             x = e.inputs(t)
-            noise = torch_noise(seed * 1_000_003 + int(ep) * 10_007 + t)
+            noise = torch_noise(seed * 1_000_003 + int(ep) * 10_007 + t, pol.n_force)
             out = pol.act(*x, noise=noise)
             ref = z['P_tau0.4'][r]
             dpos.append(np.linalg.norm((out['delta'][:, :3] - ref[:, :3]) * 1000, axis=1).mean())
@@ -361,7 +389,7 @@ def replay(a):
                 oe = pol.act(*x, noise=noise.clone(), _eval_order=True)
                 eo.append(np.linalg.norm((oe['delta'][:, :3] - ref[:, :3]) * 1000, axis=1).mean())
                 rep1.append(np.linalg.norm((o1b['delta'][:, :3] - out['delta'][:, :3]) * 1000, axis=1).mean())
-            dhand.append(np.degrees(np.abs(out['delta'][:, 9:] - ref[:, 9:])).mean())
+            dhand.append(np.degrees(np.abs(out['delta'][:, 9:21] - ref[:, 9:21])).mean())   # 21:26 = force targets
             gt = chunk_21d(e.state, e.action, t)
             back = reconstruct_chunk(gt, e.state[t, 34:37].astype(np.float64), e.state[t, 37:40].astype(np.float64))
             conv.append(float(np.abs(back[:, :3] - e.action[t:t + 16, :3]).max() * 1000))

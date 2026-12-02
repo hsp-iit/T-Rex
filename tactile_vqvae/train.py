@@ -50,6 +50,8 @@ def parse_args() -> argparse.Namespace:
                         "~76 Hz SDK force [T,5,3] windows from a TAPTIC LeRobot root.")
     p.add_argument("--lerobot_root", type=str, default="",
                    help="TAPTIC export root (required for --data_format taptic).")
+    p.add_argument("--exclude_sources", nargs="*", default=[],
+                   help="TAPTIC: drop every episode of these source repos (e.g. the held-out post-train task).")
     p.add_argument("--tactile_gap_ms", type=float, default=50.,
                    help="TAPTIC: native read gap that splits a force segment.")
     p.add_argument("--pad_short", type=int, default=1,
@@ -261,7 +263,7 @@ def main():
         train_ds, val_ds, stats, data_meta = build_taptic_datasets(
             args.lerobot_root, window=args.window, stride=args.stride,
             gap_ms=args.tactile_gap_ms, pad_short=bool(args.pad_short),
-            max_episodes=args.max_episodes, log=accelerator.print)
+            max_episodes=args.max_episodes, log=accelerator.print, exclude_sources=args.exclude_sources)
         if args.weight_tau <= 0:
             args.weight_tau = float(np.percentile(train_ds.magnitudes(200_000, args.seed), 75))
             accelerator.print(f"[VQ-VAE] auto weight_tau = {args.weight_tau:.3f} (p75 raw magnitude)")

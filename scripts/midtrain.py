@@ -155,6 +155,34 @@ def _risk_inputs(raw_model, batch, tag):
     return batch[f'risk_{tag}'], batch[f'risk_{tag}_valid']
 
 
+TACTILE_EXPERT_INPUT_EMBEDDERS = ('tacf6_embedder.', 'tactile_code_embedder.')
+
+
+def tactile_expert_param(name):
+    """Parameters only the Tactile expert uses: its MoT layers and norms (*_tactile), its velocity head, its risk
+    embedder and the touch-input embedders (force vector, VQ-VAE codes). The shared x / t embedders are not included.
+    --freeze_tactile_expert (post-train, 1 Dec) keeps exactly these at the resumed midtrain values."""
+    return ('_tactile' in name or 'final_layer_tactile' in name
+            or name.startswith(TACTILE_EXPERT_INPUT_EMBEDDERS))
+
+
+def force_target_options(args):
+    """Force targets (docs/TAPTIC_FORCE_TARGETS.md): the number of force dims appended to the chunk (0 or 5),
+    after the checks: TAPTIC data only, action_dim 26, and not with a frozen Tactile expert (its velocity head
+    would keep the 5 new zero rows, so the Tactile expert could never denoise the force dims)."""
+    from taptic.force_targets import force_targets_enabled
+    if not force_targets_enabled(args):
+        return 0
+    if getattr(args, 'data_format', 'json') != 'taptic':
+        raise ValueError('--taptic_force_targets needs --data_format taptic')
+    if int(args.action_dim) != 26:
+        raise ValueError('--taptic_force_targets 1 needs --action_dim 26 (21 + 5 fingertip |F|)')
+    if int(getattr(args, 'freeze_tactile_expert', 0) or 0):
+        raise ValueError('--taptic_force_targets cannot be combined with --freeze_tactile_expert '
+                         '(the frozen Tactile head could not learn the new force dims)')
+    return 5
+
+
 def tactile_context_schedule(args, progress):
     """Context curriculum (FACTR follow-up, 26 Nov): probability g(progress) that a training sample's Tactile
     expert KEEPS its cached [latent | action] context, or None when off. Linear from --tactile_context_keep_start
@@ -1618,6 +1646,10 @@ def save_checkpoint(model, processor, accelerator, args, epoch, global_step, sta
                     "taptic_exclude_sources": list(getattr(args, "taptic_exclude_sources", [])),
                     "taptic_vqvae_source_identity": getattr(args, "taptic_vqvae_source_identity", ""),
                     "tactile_async_touch": int(getattr(args, "tactile_async_touch", 0)),
+                    "taptic_force_targets": int(getattr(args, "taptic_force_targets", 0) or 0),
+                    "vision_degrade": {k: getattr(args, k, None) for k in (
+                        "vision_degrade", "vision_degrade_start", "vision_degrade_floor", "vision_degrade_ramp_end",
+                        "vision_degrade_other", "vision_degrade_cam_prob")},
                     "resume_state_every": int(getattr(args, "resume_state_every", 0)),
                     "resumed_from": getattr(args, "resumed_from", None),
                     "lerobot_root": getattr(args, "lerobot_root", ""),
@@ -1873,6 +1905,15 @@ def train(args):
     if args.data_format == "taptic":
         from qwen_vla.taptic_dataset import tactile_feature_dim
         tacf6_dim = tactile_feature_dim(args)
+    n_force = force_target_options(args)
+    from taptic import vision_degrade as _vdeg
+    if _vdeg.enabled(args):
+        if args.data_format != 'taptic':
+            raise ValueError('--vision_degrade needs --data_format taptic')
+        _vdeg.validate(args)
+        accelerator.print(f"[vision] degradation at contact ON: p {args.vision_degrade_start} -> floor "
+                          f"{args.vision_degrade_floor} at {args.vision_degrade_ramp_end} of training, x{args.vision_degrade_other} "
+                          f"away from contact, camera prob {args.vision_degrade_cam_prob} (taptic/vision_degrade.py)")
 
     # Creazione del modello VLA che verrà chiamato
     # Sta soltanto costruendo la struttura dei moduli e caricando i pesi di partenza.
@@ -1896,7 +1937,11 @@ def train(args):
         risk_n_frequencies=getattr(args, "risk_n_frequencies", 8),
         risk_future_head=float(getattr(args, "risk_future_head_weight", 0.)) > 0,
         risk_future_probe=bool(getattr(args, "risk_future_probe", 0)),
+        **({'force_targets': n_force} if n_force else {}),
     )
+    if n_force:
+        accelerator.print(f"[force] force targets ON: action chunk = 21 + {n_force} fingertip |F| dims "
+                          f"(docs/TAPTIC_FORCE_TARGETS.md)")
     if args.use_tactile_deform:
         model.load_deform_encoder_weights(args.deform_encoder_ckpt)
     # Inizializzazione dei pesi    
@@ -1941,7 +1986,10 @@ def train(args):
                                          log=accelerator.print)
         args.resume_load_report = {k: v for k, v in load_report.items()
                                    if k in ('new_risk_parameters_initialized', 'shape_mismatch_skipped',
-                                            'checkpoint_architecture')}
+                                            'checkpoint_architecture', 'force_grown')}
+        if n_force and 'force_grown' not in load_report and \
+                not int((load_report.get('checkpoint_architecture') or {}).get('force_targets', 0) or 0):
+            raise RuntimeError('force-target model resumed without the force growth or a force checkpoint')
         accelerator.print(f"Resumed: missing={len(load_report['missing'])}, "
                           f"unexpected={len(load_report['unexpected'])}")
 
@@ -1954,15 +2002,25 @@ def train(args):
     elif resumed_tactile:
         accelerator.print("Tactile expert weights kept from resumed midtrain checkpoint.")
 
+    freeze_expert = bool(int(getattr(args, 'freeze_tactile_expert', 0) or 0))
+    if freeze_expert and (freeze_tactile or not resumed_tactile):
+        raise ValueError('--freeze_tactile_expert needs a tactile model resumed from a midtrain checkpoint '
+                         '(RESUME_SOURCE=midtrain)')
     for name, param in model.named_parameters(): #funzione che restituisce coppie nome, parametro
         if (name.startswith("visual") or name.startswith("deform_encoder")
                 or name.startswith("tactile_vqvae")):
             # congelano visual encoder, deform encoder e VQ-VAE
             param.requires_grad = False   # embedded VQ-VAE stays frozen
         elif "_tactile" in name or "final_layer_tactile" in name:
-            param.requires_grad = (not freeze_tactile)
+            param.requires_grad = (not freeze_tactile) and not (freeze_expert and tactile_expert_param(name))
+        elif freeze_expert and tactile_expert_param(name):
+            param.requires_grad = False   # touch-input embedders of a frozen Tactile expert
         else:
             param.requires_grad = True
+    if freeze_expert:
+        n_frozen = sum(p.numel() for n, p in model.named_parameters() if tactile_expert_param(n))
+        assert n_frozen > 0 and not any(p.requires_grad for n, p in model.named_parameters() if tactile_expert_param(n))
+        accelerator.print(f"[freeze] Tactile expert frozen at the resumed midtrain weights: {n_frozen/1e6:.1f}M parameters")
 
     if getattr(model, "tactile_vqvae", None) is not None:
         model.tactile_vqvae.float().eval()
@@ -2147,6 +2205,19 @@ def train(args):
                      for k, v in batch.items()}
             raw_model = accelerator.unwrap_model(model)
             handover = select_handover(args, device)
+            if getattr(dataset, 'vision_degrade_on', False):
+                # schedule for the batches the workers build next (they prefetch a few batches ahead)
+                dataset.set_vision_progress(global_step / max(1, steps_per_epoch * args.n_epochs))
+                if 'vision_degraded' in batch:
+                    _vd_hits = getattr(train, '_vd_hits', [0, 0, 0, 0])
+                    _vd_hits[0] += int(batch['vision_degraded'].sum()); _vd_hits[1] += int(batch['vision_degraded'].numel())
+                    _vd_hits[2] += int((batch['vision_degraded'] & batch['vision_near_contact']).sum())
+                    _vd_hits[3] += int(batch['vision_near_contact'].sum()); train._vd_hits = _vd_hits
+                    if global_step % 200 == 0 and _vd_hits[1]:
+                        accelerator.print(f"[vision] step {global_step}: degraded {_vd_hits[0] / _vd_hits[1]:.1%} of samples, "
+                                          f"near contact {_vd_hits[3] / _vd_hits[1]:.1%}, degraded among near-contact "
+                                          f"{_vd_hits[2] / max(1, _vd_hits[3]):.1%}")
+                        train._vd_hits = [0, 0, 0, 0]
 
             # Vision encoder, slow/fast split, M-RoPE, FLARE queries, (risk_S),
             # action loss, no-grad handover cache and tactile loss: shared with
@@ -2513,6 +2584,36 @@ if __name__ == "__main__":
                              "of each sample); needs --risk_stats (no risk tokens needed).")
     parser.add_argument("--tactile_context_risk_scale", type=float, default=0.,
                         help="r_F giving the full curriculum; 0 = the risk statistics' high gate threshold.")
+    parser.add_argument("--taptic_force_targets", type=int, default=0,
+                        help="Force targets (docs/TAPTIC_FORCE_TARGETS.md): 1 appends the fingertip force magnitude "
+                             "per finger (5 dims) to the action chunk (needs --action_dim 26 and a stats file with "
+                             "a force block); a 21-D checkpoint is grown on resume. 0 = unchanged.")
+    parser.add_argument("--vision_degrade", choices=("none", "contact"), default="none",
+                        help="USER 2 Dec (taptic/vision_degrade.py): contact = corrupt the camera images the whole "
+                             "model sees, mostly around contact, start -> floor (kept to the end). none = unchanged.")
+    parser.add_argument("--vision_degrade_start", type=float, default=0.8,
+                        help="degradation probability of a near-contact sample at the start of training")
+    parser.add_argument("--vision_degrade_floor", type=float, default=0.3,
+                        help="probability after --vision_degrade_ramp_end, kept until the end")
+    parser.add_argument("--vision_degrade_ramp_end", type=float, default=0.75,
+                        help="fraction of training where the probability reaches the floor")
+    parser.add_argument("--vision_degrade_other", type=float, default=0.25,
+                        help="multiplier of the probability for samples away from contact")
+    parser.add_argument("--vision_degrade_cam_prob", type=float, default=0.7,
+                        help="per-camera corruption probability of a degraded sample (at least one camera)")
+    parser.add_argument("--freeze_tactile_expert", type=int, default=0,
+                        help="Post-train (1 Dec): 1 keeps the Tactile expert (its layers, head, risk embedder and "
+                             "touch-input embedders) at the resumed midtrain weights; only the rest trains. Needs "
+                             "--resume_source midtrain. 0 = unchanged.")
+    parser.add_argument("--taptic_end_pad", type=int, default=0,
+                        help="1 (USER 1 Dec): every frame is a training sample; past the last frame the action "
+                             "repeats the last recorded action and the FLARE frame is the last frame (edge padding as "
+                             "upstream T-Rex). 0 = a sample needs its whole future window (the last 3.2 s of every "
+                             "recording are never a current frame).")
+    parser.add_argument("--taptic_keep_pauses", type=int, default=0,
+                        help="1 (USER 1 Dec): use the saved frames as they are across teleoperation pauses (capture-"
+                             "clock jumps > 150 ms), dropping the still frames right after each resume; touch still read "
+                             "at each frame's real capture time. 0 = no sample window may cross a pause.")
     parser.add_argument("--taptic_exclude_sources", nargs="*", default=[],
                         help="Dataset variant: drop every episode whose source_repo is listed (e.g. "
                              "TAPTIC/unscrew_the_bottle in the derived dataset with the re-collected unscrew). "

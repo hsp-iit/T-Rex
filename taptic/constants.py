@@ -32,6 +32,10 @@ XHAND_JOINTS = (
 # ── T-REX adapted dims ───────────────────────────────────────────────────────
 ACTION_DIM = 21                 # [dp(3), rot6d(6), xhand q(12)]
 ACTION_CHUNK = 16
+# Force targets (docs/TAPTIC_FORCE_TARGETS.md, --taptic_force_targets 1): fingertip |F| per finger appended
+# to the chunk -> [dp(3), rot6d(6), xhand q(12), |F| thumb..little (5)].
+FORCE_TARGET_DIM = 5
+ACTION_DIM_FORCE = ACTION_DIM + FORCE_TARGET_DIM   # 26
 N_FINGERS = 5
 TAC_DIM = 3                     # (Fx, Fy, Fz) per fingertip, SDK calc_force
 TAC_FLAT = N_FINGERS * TAC_DIM  # 15

@@ -43,10 +43,13 @@ import numpy as np
 import PIL.Image
 import torch
 import torch.nn.functional as F
-from taptic.actions import chunk_21d, rotvec_gd_to_matrix
+from taptic.actions import chunk_21d, force_target_chunk, rotvec_gd_to_matrix
+from taptic.force_targets import (denormalize_chunk, expected_action_dim, force_targets_enabled, normalize_chunk,
+                                  validate_force_stats)
 from taptic.data import (Source, CAMERAS, NORMALIZATIONS, finite, normalize, denormalize,
                          tactile_at, tactile_stream_between)
 from taptic.video import VideoReader
+from taptic import vision_degrade as vdeg
 from taptic.timing import build_quality, latest_quality
 from taptic.force_history import build_force_track, history_at, spread_history_at
 from taptic.risk import (RiskConfig, RiskStats, risk_features, features_at, joint_track_from_frames,
@@ -123,8 +126,11 @@ def load_force_stats(cfg):
 
 
 def validate_config(cfg):
-    if (cfg.action_dim, cfg.action_chunk) != (21, 16):
-        raise ValueError('TAPTIC requires action_dim=21, action_chunk=16')
+    # Force targets (docs/TAPTIC_FORCE_TARGETS.md, --taptic_force_targets 1): 5 fingertip |F| dims appended -> 26.
+    want = expected_action_dim(cfg)
+    if (cfg.action_dim, cfg.action_chunk) != (want, 16):
+        raise ValueError(f'TAPTIC requires action_dim={want}, action_chunk=16'
+                         + (' (force targets on)' if want != 21 else ''))
     mode = tactile_input(cfg)
     if getattr(cfg, 'use_tactile_deform', 0):
         raise ValueError('TAPTIC requires use_tactile_deform=0')
@@ -184,6 +190,9 @@ class TRexTapticDataset(torch.utils.data.Dataset):
         if lo.shape != shape or hi.shape != shape or not np.isfinite([lo, hi]).all() or np.any(hi <= lo):
             raise ValueError('invalid action normalization statistics')
         self.action_stats = st
+        # Force targets: the 5 |F| dims use their own train-only bounds from the same stats file ("force" block).
+        self.force_targets = force_targets_enabled(config)
+        self.force_target_stats = validate_force_stats(block, st) if self.force_targets else None
         self.scope = self.source.episodes if episode_ids is None else self.source.episodes.loc[episode_ids]
         # Dataset variant selection (docs/TOUCH_MODULES.md): drop every episode recorded in these source repos,
         # e.g. the old 10 Hz unscrew when the derived dataset also holds its re-collection.
@@ -202,6 +211,22 @@ class TRexTapticDataset(torch.utils.data.Dataset):
         self.flare_frame_stride = int(getattr(config, 'flare_frame_stride', 1))
         if self.flare_frame_stride < 1:
             raise ValueError('FLARE stride must be positive')
+        # End padding (USER 1 Dec, glass model never releases on the robot): by default a sample needs its whole
+        # future window inside the recording (16 actions and the FLARE frames, 3.2 s), so the last 3.2 s of every
+        # recording are never a current frame and the last ~1.7 s of actions never a target -- the release. With
+        # taptic_end_pad=1 every frame is a sample; past the last frame the action repeats the last recorded action
+        # (the robot holds still), the FLARE frame is the last frame and slot times continue at 100 ms (as upstream
+        # T-Rex / LeRobot pad with the edge frame). Recorder pauses inside the real part still exclude a sample.
+        self.end_pad = bool(int(getattr(config, 'taptic_end_pad', 0) or 0))
+        # Teleoperation pauses (USER 1 Dec): operators stop when the human hand leaves the camera, reposition and
+        # resume; the robot holds still, nothing is saved, touch keeps recording (jobs/glass/pause_consistency.py).
+        # By default a capture-clock jump > 150 ms is a break: no sample window may cross it (a third of the
+        # post-train frames are never a sample). With taptic_keep_pauses=1 the saved frames are used as they are
+        # (as upstream T-Rex): windows run across pauses, the frames where the robot still stands right after a
+        # resume are dropped from the sequence (arm < 1 mm and finger commands < 1 deg per frame, at most 10), and
+        # touch is still read at each frame's real capture time.
+        self.keep_pauses = bool(int(getattr(config, 'taptic_keep_pauses', 0) or 0))
+        self._keep, self._pos = {}, {}
         self.tactile_input = tactile_input(config)
         self.use_vqvae = bool(getattr(config, 'use_tactile_vqvae', 0))
         self.vq_window = int(getattr(config, 'vqvae_window', 16))
@@ -271,9 +296,20 @@ class TRexTapticDataset(torch.utils.data.Dataset):
                                      'or does not train on')
             else:
                 raise ValueError('risk statistics belong to a different dataset')
+        # Vision degradation at contact (USER 2 Dec, taptic/vision_degrade.py): training split only. The training
+        # progress reaches the persistent loader workers through a shared-memory tensor set by the trainer.
+        self.vision_degrade_on = vdeg.enabled(config)
+        if self.vision_degrade_on:
+            vdeg.validate(config)
+        self._vd_progress = torch.zeros(1, dtype=torch.float64).share_memory_() if self.vision_degrade_on else None
         self._cache_key = None
         self._video = VideoReader()
         self._set_split(split)
+
+    def set_vision_progress(self, progress):
+        """Training progress (0..1) for the vision-degradation schedule; a no-op when the option is off."""
+        if self._vd_progress is not None:
+            self._vd_progress[0] = float(progress)
 
     def _touch_event_flags(self, config):
         """{episode: bool [T]} = frame t lies in an event window (taptic/touch_events.py), for every episode in
@@ -315,16 +351,48 @@ class TRexTapticDataset(torch.utils.data.Dataset):
         self._rows = []
         counts = []
         for ep in self.scope.index[self.scope.suggested_split == split]:
-            anchors = self.source.anchors(int(ep))
             horizon = max(15, self.n_flare_steps * self.flare_frame_stride)
             times = self.source.clocks(int(ep))
-            anchors = np.asarray([t for t in anchors if t + horizon < len(times)
-                                  and not np.any(np.diff(times[t:t+horizon+1]) > 150_000_000)], dtype=np.int64)
+            if self.keep_pauses:
+                K = self._kept_frames(int(ep), times)
+                every = np.arange(len(K), dtype=np.int64)
+                ok = every if self.end_pad else every[every + horizon < len(K)]
+                anchors = K[ok]
+            elif self.end_pad:
+                n = len(times)
+                seg = np.r_[0, np.cumsum(np.diff(times) > 150_000_000)]
+                every = np.arange(n, dtype=np.int64)
+                anchors = every[seg[np.minimum(every + horizon, n - 1)] == seg[every]]
+            else:
+                anchors = self.source.anchors(int(ep))
+                anchors = np.asarray([t for t in anchors if t + horizon < len(times)
+                                      and not np.any(np.diff(times[t:t+horizon+1]) > 150_000_000)], dtype=np.int64)
             if len(anchors):
                 self._rows.extend((int(ep), int(t)) for t in anchors)
                 counts.append(len(anchors))
         self._cum_frames = np.cumsum(counts).astype(np.int64)
         self._num_episodes = len(counts)
+
+    STILL_ARM_M, STILL_CMD_RAD, STILL_MAX = 1e-3, np.deg2rad(1.), 10
+
+    def _kept_frames(self, ep, times):
+        """taptic_keep_pauses: file frame indices kept as the episode's sequence (still frames after a resume dropped)."""
+        if ep not in self._keep:
+            d = self.source.frames(ep)
+            s = np.stack(d['observation.state']).astype(np.float64)
+            a = np.stack(d.action).astype(np.float64)
+            drop = np.zeros(len(times), bool)
+            for i in np.flatnonzero(np.diff(times) > 150_000_000):
+                for j in range(i + 2, min(len(times), i + 2 + self.STILL_MAX)):
+                    if (np.linalg.norm(s[j, 34:37] - s[j - 1, 34:37]) < self.STILL_ARM_M
+                            and np.abs(a[j, 6:18] - a[j - 1, 6:18]).max() < self.STILL_CMD_RAD):
+                        drop[j] = True
+                    else:
+                        break
+            K = np.flatnonzero(~drop).astype(np.int64)
+            self._keep[ep] = K
+            self._pos[ep] = {int(f): n for n, f in enumerate(K)}
+        return self._keep[ep]
 
     def create_val_split(self, val_ratio=None, seed=None):
         # Source-recording split shipped in metadata; never randomly split frames.
@@ -373,13 +441,36 @@ class TRexTapticDataset(torch.utils.data.Dataset):
     def __getitem__(self, idx):
         ep, t = self._rows[idx]
         d, s, a, times, sm, available = self._episode(ep)
+        if self.keep_pauses:
+            # sequence = kept file frames; the chunk / FLARE frames are the next kept frames, across pauses
+            K = self._kept_frames(ep, times); j = self._pos[ep][t]
+            n_pad = max(0, j + 16 - len(K))
+            if n_pad and not self.end_pad:
+                raise IndexError(f'sample at frame {t} needs {n_pad} frames past the end of episode {ep}')
+            idx16 = K[np.minimum(np.arange(j, j + 16), len(K) - 1)]
+            a_w = np.concatenate([a[:t], a[idx16]])                       # a_w[t:t+16] = the chunk's actions
+            slot = times[idx16].copy()
+            if n_pad:
+                slot[16 - n_pad:] = times[K[-1]] + 100_000_000 * np.arange(1, n_pad + 1, dtype=np.int64)
+            times_w = np.concatenate([times[:t], slot])
+        else:
+            n_pad = max(0, t + 16 - len(times))
+            if n_pad and not self.end_pad:
+                raise IndexError(f'sample at frame {t} needs {n_pad} frames past the end of episode {ep}')
+            idx16 = np.minimum(np.arange(t, t + 16), len(times) - 1)   # chunk frames (last frame repeated past the end)
+            # a_w / times_w: the action / slot clock extended past the last frame (end padding only).
+            a_w = np.concatenate([a, np.repeat(a[-1:], n_pad, 0)]) if n_pad else a
+            times_w = (np.concatenate([times, times[-1] + 100_000_000 * np.arange(1, n_pad + 1, dtype=np.int64)])
+                       if n_pad else times)
         slow_ns = int(times[t])
         delay_ns = self._delay_ns(idx)
         fast_ns = slow_ns + delay_ns
-        slot_ns = times[t:t+16]
+        slot_ns = times_w[t:t+16]
         # F stays inside this anchor's continuous chunk window (anchors exclude
         # recorder pauses), so no paused interval or other episode is touched.
-        aligned = bool(fast_ns <= int(slot_ns[-1]) and not np.any(np.diff(times[t:t+16]) > 150_000_000))
+        # keep_pauses: a teleoperation pause inside the window is not a break (touch keeps recording through it).
+        aligned = bool(fast_ns <= int(slot_ns[-1]) and
+                       (self.keep_pauses or not np.any(np.diff(times_w[t:t+16]) > 150_000_000)))
         slot_mask = (slot_ns >= fast_ns) if aligned else np.zeros(16, bool)
         native = not bool(self.source.episodes.loc[ep, 'tactile_interpolated'])
         stale_ms = getattr(self.config, 'tactile_stale_ms', 50.) if native else getattr(self.config, 'tactile_legacy_stale_ms', 150.)
@@ -408,6 +499,14 @@ class TRexTapticDataset(torch.utils.data.Dataset):
         flare = []
         for k in range(self.n_flare_steps):
             ft = t + (k + 1) * self.flare_frame_stride
+            if self.keep_pauses:
+                jj = j + (k + 1) * self.flare_frame_stride
+                if jj >= len(K) and not self.end_pad:
+                    raise ValueError('FLARE target outside the kept sequence')
+                flare.append(self._img(ep, CAMERAS[0], int(K[min(jj, len(K) - 1)])))
+                continue
+            if self.end_pad:
+                ft = min(ft, len(times) - 1)      # explicit end padding: the last frame
             # Full valid target windows only (no hidden clamping or time gaps).
             if ft >= len(times) or np.any(np.diff(times[t:ft+1]) > 150_000_000):
                 raise ValueError('FLARE target outside valid temporal window; lower horizon or disable FLARE')
@@ -459,11 +558,11 @@ class TRexTapticDataset(torch.utils.data.Dataset):
             if self.risk_future:
                 # Targets only: causal r(t_k) at each recorded slot time, strictly after S / F.
                 future = {'risk': feats['risk'][2:].astype(np.float32),
-                          'valid': feats['risk_valid'][2:].astype(bool),
+                          'valid': feats['risk_valid'][2:].astype(bool) & (np.arange(16) < 16 - n_pad),
                           'after_S': np.asarray(slot_ns > slow_ns, bool),
                           'after_F': np.asarray(slot_ns > fast_ns, bool) & aligned}
         return {'head': self._img(ep, CAMERAS[0], t), 'fast': [self._img(ep, CAMERAS[1], t)],
-                'language': self.source.episodes.loc[ep, 'caption'], 'action_chunk': chunk_21d(s, a, t),
+                'language': self.source.episodes.loc[ep, 'caption'], 'action_chunk': self._chunk(s, a_w, t, idx16),
                 'tactile_f6': policy_tactile, 'tactile_taxels': taxels,
                 'force_history': force_history, 'force_valid': force_valid_tick,
                 'force_history_n_real': n_real,
@@ -473,11 +572,13 @@ class TRexTapticDataset(torch.utils.data.Dataset):
                 'meta': {'episode': ep, 'frame': t, 'observation_ns': int(times[t]),
                          'tactile_available_ns': sample_ns, 'clock_is_nominal': not native,
                          'recording_gap_before_tick': recorder_gap,
-                         'action_timestamps_ns': times[t:t+16].copy(),
+                         'action_timestamps_ns': times_w[t:t+16].copy(), 'end_pad_slots': n_pad,
                          'slow_ns': slow_ns, 'fast_ns': fast_ns, 'tactile_delay_ns': delay_ns,
                          'fast_tick_aligned': aligned}, 'delay_k': 0,
                 'risk_S': risk_S, 'risk_F': risk_F, 'tactile_slot_mask': slot_mask,
-                'risk_future': future, 'force_contact': force_contact, 'touch_event': touch_event}
+                'risk_future': future, 'force_contact': force_contact, 'touch_event': touch_event,
+                'near_contact': (vdeg.near_contact(s, t, self.contact_threshold)
+                                 if self.vision_degrade_on and self.split == 'train' else False)}
 
     def anchor_risk(self, log=None):
         """r_S (risk at the slow tick S = times[t]) and its validity for every row of this split,
@@ -508,11 +609,20 @@ class TRexTapticDataset(torch.utils.data.Dataset):
                 log(f'[risk] anchor risk: {n + 1} episodes')
         return risk, valid
 
+    def _chunk(self, s, a_w, t, frames):
+        """[16, 21] delta-base chunk from a_w (the actions with a_w[t:t+16] = the chunk's actions, end padding /
+        kept frames applied), + the [16, 5] force targets at the same file frames when enabled: t..t+15 by default,
+        the last frame repeated past the end (end padding), the next kept frames across pauses (keep_pauses)."""
+        c = chunk_21d(s, a_w, t)
+        if not self.force_targets:
+            return c
+        return np.concatenate([c, force_target_chunk(s, frames)], 1).astype(np.float32)
+
     def normalize_actions(self, x):
-        return normalize(x, self.action_stats)
+        return normalize_chunk(x, self.action_stats, self.force_target_stats)
 
     def denormalize_actions(self, x):
-        return denormalize(x, self.action_stats)
+        return denormalize_chunk(x, self.action_stats, self.force_target_stats)
 
     def _pil(self, arr):
         img = PIL.Image.fromarray(arr)
@@ -521,7 +631,7 @@ class TRexTapticDataset(torch.utils.data.Dataset):
     def collate_fn(self, batch: List[Dict]) -> Dict:
         cfg = self.config
         B = len(batch)
-        actions = np.stack([x["action_chunk"] for x in batch]).astype(np.float32)        # [B,16,21]
+        actions = np.stack([x["action_chunk"] for x in batch]).astype(np.float32)        # [B,16,21] ([B,16,26] force targets)
         norm_actions = torch.tensor(self.normalize_actions(actions),
                                     dtype=torch.bfloat16)
         # ── flow matching (identical to MidtrainTacFlareDataset.collate_fn) ──
@@ -546,8 +656,22 @@ class TRexTapticDataset(torch.utils.data.Dataset):
                 hist = torch.from_numpy(np.stack([x['force_history'] for x in batch]))  # [B,W,5,3] raw
 
         all_ids, all_pv, all_thw = [], [], []
+        # Vision degradation at contact (training split only; FLARE target frames are never corrupted).
+        vd = self.vision_degrade_on and self.split == 'train'
+        if vd:
+            p_contact = vdeg.schedule(cfg, float(self._vd_progress[0]))
+            w_other = float(cfg.vision_degrade_other)
+            cam_prob = float(getattr(cfg, 'vision_degrade_cam_prob', 0.7))
+            rng = np.random.default_rng(int(torch.randint(0, 2 ** 31 - 1, (1,))))
+            vd_flags = []
         for x in batch:
-            imgs = [self._pil(x["head"])] + [self._pil(f) for f in x["fast"]]
+            head, fast = x["head"], x["fast"]
+            if vd:
+                hit = bool(rng.random() < p_contact * (1. if x['near_contact'] else w_other))
+                if hit:
+                    head, fast, _, _ = vdeg.degrade_sample(head, fast, rng, cam_prob)
+                vd_flags.append((hit, bool(x['near_contact'])))
+            imgs = [self._pil(head)] + [self._pil(f) for f in fast]
             content = ([{"type": "image"}, {"type": "text", "text": x["language"]}]
                        + [{"type": "image"} for _ in x["fast"]])
             text = self.processor.apply_chat_template([{"role": "user", "content": content}],
@@ -627,6 +751,8 @@ class TRexTapticDataset(torch.utils.data.Dataset):
             "recorded_haptics": {k: torch.from_numpy(np.stack([x["recorded_haptics"][k] for x in batch]))
                                  for k in batch[0]["recorded_haptics"]},
             "contact_features": None, "contact_risk": None,
+            **({"vision_degraded": torch.tensor([f[0] for f in vd_flags]),
+                "vision_near_contact": torch.tensor([f[1] for f in vd_flags])} if vd else {}),
             "tactile_loss_mask": loss_mask,
             "force_history_n_real": torch.tensor([x['force_history_n_real'] for x in batch]),
             "tactile_slot_mask": slot_mask,

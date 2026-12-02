@@ -27,9 +27,18 @@ from .stats import TacF6Stats
 TAPTIC_FORCE_SIGNAL = 'taptic_sdk_force'
 
 
-def native_episodes(source: Source, split: str) -> List[int]:
+def native_episodes(source: Source, split: str, exclude_sources: Sequence[str] = ()) -> List[int]:
+    """Native-touch episodes of a split; exclude_sources drops every episode recorded in these source repos
+    (1 Dec, card plan: an encoder that never saw the held-out post-train task)."""
     e = source.episodes
-    return sorted(map(int, e.index[(e.suggested_split == split) & (~e.tactile_interpolated.astype(bool))]))
+    keep = (e.suggested_split == split) & (~e.tactile_interpolated.astype(bool))
+    excl = set(exclude_sources or ())
+    if excl:
+        unknown = excl - set(e.source_repo.astype(str))
+        if unknown:
+            raise ValueError(f'exclude_sources not in this dataset: {sorted(unknown)}')
+        keep &= ~e.source_repo.astype(str).isin(excl)
+    return sorted(map(int, e.index[keep]))
 
 
 def load_tracks(source: Source, episodes: Sequence[int], gap_ms: float = 50.,
@@ -107,10 +116,11 @@ class TapticForceWindowDataset(Dataset):
 
 
 def build_taptic_datasets(root: str, window: int = 16, stride: int = 4, gap_ms: float = 50.,
-                          pad_short: bool = True, max_episodes: int = 0, log=print):
+                          pad_short: bool = True, max_episodes: int = 0, log=print, exclude_sources=()):
     """Train/val datasets from the shipped source-recording split; stats from train only."""
     source = Source(root)
-    tr_eps, va_eps = native_episodes(source, 'train'), native_episodes(source, 'val')
+    tr_eps = native_episodes(source, 'train', exclude_sources)
+    va_eps = native_episodes(source, 'val', exclude_sources)
     if max_episodes:
         tr_eps, va_eps = tr_eps[:max_episodes], va_eps[:max(1, max_episodes // 8)]
     if not tr_eps or not va_eps:
@@ -124,6 +134,7 @@ def build_taptic_datasets(root: str, window: int = 16, stride: int = 4, gap_ms: 
                                    window, stride, pad_short)
     meta = {'input_signal': TAPTIC_FORCE_SIGNAL, 'source_identity': source.identity,
             'train_episodes': tr_eps, 'val_episodes': va_eps, 'gap_ms': gap_ms,
+            'exclude_sources': sorted(exclude_sources or ()),
             'window': window, 'stride': stride, 'pad_short': pad_short,
             'normalization': 'train-only per-channel q01/q99 min-max to [-1,1], clipped',
             'channel_order': 'thumb,index,middle,ring,little x (x,y,z) SDK calc_force counts'}

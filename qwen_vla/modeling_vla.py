@@ -93,10 +93,17 @@ class Qwen3VLVLAModel(nn.Module):
         risk_n_frequencies:      int  = 8,
         risk_future_head:        bool = False,
         risk_future_probe:       bool = False,
+        force_targets:           int  = 0,
     ):
         super().__init__()
         self.config             = config
         self.action_dim         = action_dim
+        # Force targets (docs/TAPTIC_FORCE_TARGETS.md): the last `force_targets` action dims are fingertip |F|
+        # targets denoised with the rest of the chunk (no separate head). 0 = the original layout.
+        self.force_targets      = int(force_targets or 0)
+        if self.force_targets not in (0, 5) or (self.force_targets and action_dim <= self.force_targets):
+            raise ValueError(f'force_targets must be 0 or 5 (one per finger) with action_dim > 5, got '
+                             f'{force_targets} (action_dim {action_dim})')
         self.action_chunk       = action_chunk
         self.tacf6_dim          = tacf6_dim
         self.use_tactile_deform = use_tactile_deform
@@ -234,6 +241,7 @@ class Qwen3VLVLAModel(nn.Module):
         risk_n_frequencies:       int  = 8,
         risk_future_head:         bool = False,
         risk_future_probe:        bool = False,
+        force_targets:            int  = 0,
     ) -> "Qwen3VLVLAModel":
         """
         Build a Qwen3VLVLAModel by:
@@ -286,6 +294,7 @@ class Qwen3VLVLAModel(nn.Module):
             risk_n_frequencies = risk_n_frequencies,
             risk_future_head = risk_future_head,
             risk_future_probe = risk_future_probe,
+            force_targets = force_targets,
         )
         # Capture only the get_rope_index function — do NOT store the full
         # base model as an attribute, because nn.Module.__setattr__ would
@@ -565,7 +574,9 @@ class Qwen3VLVLAModel(nn.Module):
                 'risk_n_frequencies': self.risk_n_frequencies if self.use_risk_tokens else None,
                 'risk_future_head': self.risk_future_head, 'risk_future_probe': self.risk_future_probe,
                 'action_stream': 'fast|state|' + ('risk_S|' if self.use_risk_tokens else '') + 't|x',
-                'tactile_stream': 'tac_obs|' + ('risk_F|' if self.use_risk_tokens else '') + 'tau|x'}
+                'tactile_stream': 'tac_obs|' + ('risk_F|' if self.use_risk_tokens else '') + 'tau|x',
+                # force targets: key present only when on, so the contract of every other model is unchanged
+                **({'force_targets': self.force_targets} if self.force_targets else {})}
 
     # 1. Costruisce gli embedding dei token testuali
     # 2. Sostituisce gli embedding dei segnaposto visivi

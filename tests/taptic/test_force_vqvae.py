@@ -456,3 +456,21 @@ def test_tiny_mot_tactile_step_with_force_and_vq_codes(root, source, tmp_path):
     v2 = v.detach().clone().requires_grad_(True)
     tactile_flow_loss(v2, target, b['tactile_loss_mask']).backward()
     assert v2.grad[0].abs().sum() > 0 and not v2.grad[1].any()
+
+
+@pytest.mark.skipif(not os.environ.get('TAPTIC_ROOT'), reason='set TAPTIC_ROOT')
+def test_encoder_episode_exclusion():
+    """exclude_sources (1 Dec, card plan) drops exactly the episodes of the named source repos, in both splits;
+    an unknown repo is refused; no exclusion = unchanged."""
+    from taptic.data import Source
+    from tactile_vqvae.data.taptic import native_episodes
+    src = Source(os.environ['TAPTIC_ROOT'])
+    e = src.episodes
+    repo = 'TAPTIC/insert_credit_card'
+    assert repo in set(e.source_repo.astype(str))
+    for split in ('train', 'val'):
+        full, cut = native_episodes(src, split), native_episodes(src, split, [repo])
+        card = {i for i in full if str(e.loc[i, 'source_repo']) == repo}
+        assert card and set(cut) == set(full) - card
+    with pytest.raises(ValueError):
+        native_episodes(src, 'train', ['TAPTIC/no_such_task'])

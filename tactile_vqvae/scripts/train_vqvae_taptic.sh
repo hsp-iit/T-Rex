@@ -31,6 +31,9 @@ USE_WANDB=${USE_WANDB:-0}
 SMOKE=${SMOKE:-0}
 EXTRA=()
 if [[ "$SMOKE" == 1 ]]; then EXTRA=(--smoke_test 1 --max_episodes 8 --num_workers 0); N_GPUS=1; fi
+# EXCLUDE_SOURCES="REPO ..." (1 Dec): episodes of these source repos are never seen by the encoder
+read -ra EXCL <<< "${EXCLUDE_SOURCES:-}"
+if [[ ${#EXCL[@]} -gt 0 ]]; then EXTRA+=(--exclude_sources "${EXCL[@]}"); fi
 
 export PYTHONPATH="$PWD:${PYTHONPATH:-}"
 "$PYTHON" -m accelerate.commands.launch --num_processes "$N_GPUS" --num_machines 1 \

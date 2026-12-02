@@ -113,6 +113,46 @@ if [[ "${TACTILE_CONTEXT_CURRICULUM}" != "none" ]]; then
 elif [[ "${TACTILE_CONTEXT_RISK_WEIGHTED}" != "0" ]]; then
   echo "TACTILE_CONTEXT_RISK_WEIGHTED needs TACTILE_CONTEXT_CURRICULUM" >&2; exit 2
 fi
+# Frozen Tactile expert (post-train, 1 Dec): TACTILE_FREEZE_EXPERT=1 keeps the resumed Tactile expert fixed.
+TACTILE_FREEZE_EXPERT=${TACTILE_FREEZE_EXPERT:-0}
+case "${TACTILE_FREEZE_EXPERT}" in
+  0) ;;
+  1) TOUCH_ARGS+=(--freeze_tactile_expert 1) ;;
+  *) echo "TACTILE_FREEZE_EXPERT must be 0 or 1" >&2; exit 2 ;;
+esac
+# Force targets (docs/TAPTIC_FORCE_TARGETS.md): TACTILE_FORCE_TARGETS=1 appends the 5 fingertip |F| dims to the
+# chunk (action_dim 26; the stats file needs a force block, scripts/taptic/make_stats.py --force-targets).
+TACTILE_FORCE_TARGETS=${TACTILE_FORCE_TARGETS:-0}
+ACTION_DIM=21
+case "${TACTILE_FORCE_TARGETS}" in
+  0) ;;
+  1) ACTION_DIM=26; TOUCH_ARGS+=(--taptic_force_targets 1) ;;
+  *) echo "TACTILE_FORCE_TARGETS must be 0 or 1" >&2; exit 2 ;;
+esac
+# End padding (1 Dec): TAPTIC_END_PAD=1 trains on every frame, padding past the end with the last action / frame.
+TAPTIC_END_PAD=${TAPTIC_END_PAD:-0}
+case "${TAPTIC_END_PAD}" in
+  0) ;;
+  1) TOUCH_ARGS+=(--taptic_end_pad 1) ;;
+  *) echo "TAPTIC_END_PAD must be 0 or 1" >&2; exit 2 ;;
+esac
+# Teleoperation pauses (1 Dec): TAPTIC_KEEP_PAUSES=1 uses the saved frames across pauses (still frames after resume dropped).
+TAPTIC_KEEP_PAUSES=${TAPTIC_KEEP_PAUSES:-0}
+case "${TAPTIC_KEEP_PAUSES}" in
+  0) ;;
+  1) TOUCH_ARGS+=(--taptic_keep_pauses 1) ;;
+  *) echo "TAPTIC_KEEP_PAUSES must be 0 or 1" >&2; exit 2 ;;
+esac
+# Vision degradation at contact (USER 2 Dec, taptic/vision_degrade.py): VISION_DEGRADE=contact corrupts the camera images
+# the whole model sees, mostly around contact, start -> floor (kept to the end). none = no flag passed.
+VISION_DEGRADE=${VISION_DEGRADE:-none}
+case "${VISION_DEGRADE}" in
+  none) ;;
+  contact) TOUCH_ARGS+=(--vision_degrade contact --vision_degrade_start "${VISION_DEGRADE_START:-0.8}"
+                        --vision_degrade_floor "${VISION_DEGRADE_FLOOR:-0.3}" --vision_degrade_ramp_end "${VISION_DEGRADE_RAMP_END:-0.75}"
+                        --vision_degrade_other "${VISION_DEGRADE_OTHER:-0.25}" --vision_degrade_cam_prob "${VISION_DEGRADE_CAM_PROB:-0.7}") ;;
+  *) echo "VISION_DEGRADE must be none or contact" >&2; exit 2 ;;
+esac
 EXPERIMENT_NAME=${EXPERIMENT_NAME:-trex_midtrain_taptic_${VARIANT}}
 RUN_NAME=${RUN_NAME:-${EXPERIMENT_NAME}_$(date +%m%d_%H%M)}
 
@@ -160,7 +200,7 @@ accelerate launch \
     --taptic_tactile_input sdk_force \
     --n_epochs "${EPOCHS}" \
     --save_freq "${SAVE_FREQ}" \
-    --action_dim 21 \
+    --action_dim "${ACTION_DIM}" \
     --action_chunk 16 \
     --train_bsz_per_gpu "${TRAIN_BSZ}" \
     --learning_rate "${LR}" \

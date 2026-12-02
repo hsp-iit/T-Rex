@@ -206,11 +206,13 @@ def denormalize(x, stats):
     return ((np.asarray(x, np.float32) + 1) * .5 * (hi - lo) + lo).astype(np.float32)
 
 
-def fit_stats(source, train_episodes=None, normalization='affine_train_minmax_unclipped'):
+def fit_stats(source, train_episodes=None, normalization='affine_train_minmax_unclipped', force_targets=False):
+    """Train-only statistics. force_targets=True also fits the 'force' block (docs/TAPTIC_FORCE_TARGETS.md): bounds of
+    the fingertip |F| targets at the chunk frames, same scheme as the action bounds; off = unchanged output."""
     if normalization not in NORMALIZATIONS:
         raise ValueError(f'normalization must be one of {NORMALIZATIONS}')
     per_step = normalization == 'trex_q01_q99_per_step_clipped'
-    chunks, states = [], []
+    chunks, states, force_chunks = [], [], []
     ids = sorted(map(int, train_episodes if train_episodes is not None else
                      source.episodes.index[source.episodes.suggested_split == 'train']))
     if not ids or any(source.episodes.loc[e, 'suggested_split'] != 'train' for e in ids):
@@ -238,6 +240,9 @@ def fit_stats(source, train_episodes=None, normalization='affine_train_minmax_un
             states.append(state21.astype(np.float32))
         for t in source.anchors(ep):
             c = chunk_21d(s, a, int(t))
+            if force_targets:
+                from .actions import force_target_chunk
+                force_chunks.append(force_target_chunk(s, np.arange(int(t), int(t) + 16)))
             lo, hi = np.minimum(lo, c.min(0)), np.maximum(hi, c.max(0))
             if per_step:
                 chunks.append(c.astype(np.float32))
@@ -262,8 +267,12 @@ def fit_stats(source, train_episodes=None, normalization='affine_train_minmax_un
         shi = np.where(shi - slo < 1e-6, slo + 1., shi)
         state = {'min': slo.tolist(), 'max': shi.tolist()}
         action = {'min': lo.tolist(), 'max': hi.tolist(), 'mask': [True] * 21, 'constant': constant.tolist()}
-    return {'taptic': {'state': state, 'action': action,
-                       'train_episodes': ids, 'source_identity': source.identity,
-                       'num_chunks': n, 'normalization': normalization,
-                       'taxel_scale': [128., 128., 255.],
-                       'action_layout': 'flange delta xyz m, rotation columns 1/2, absolute hand rad'}}
+    out = {'taptic': {'state': state, 'action': action,
+                      'train_episodes': ids, 'source_identity': source.identity,
+                      'num_chunks': n, 'normalization': normalization,
+                      'taxel_scale': [128., 128., 255.],
+                      'action_layout': 'flange delta xyz m, rotation columns 1/2, absolute hand rad'}}
+    if force_targets:
+        from .force_targets import fit_force_bounds
+        out['taptic']['force'] = fit_force_bounds(np.stack(force_chunks), per_step)
+    return out

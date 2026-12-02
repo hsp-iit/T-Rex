@@ -28,8 +28,9 @@ from __future__ import annotations
 import numpy as np
 from scipy.spatial.transform import Rotation as Rot
 
-from .constants import (ACTION_CHUNK, ACTION_DIM, ACTION_EE_POS, ACTION_EE_ROTVEC,
-                        ACTION_XHAND, GRIPPER_DOWN_ROTVEC, STATE_EE_POS, STATE_EE_ROTVEC)
+from .constants import (ACTION_CHUNK, ACTION_DIM, ACTION_DIM_FORCE, ACTION_EE_POS, ACTION_EE_ROTVEC,
+                        ACTION_XHAND, FORCE_TARGET_DIM, GRIPPER_DOWN_ROTVEC, STATE_EE_POS, STATE_EE_ROTVEC,
+                        STATE_XHAND_FORCE)
 
 _RX_PI = Rot.from_rotvec(GRIPPER_DOWN_ROTVEC).as_matrix()
 
@@ -74,6 +75,29 @@ def chunk_21d(state: np.ndarray, action: np.ndarray, t: int, chunk: int = ACTION
     dR = np.einsum("ji,kjl->kil", R0, Rk)                                       # R0^T @ R_k
     out = np.concatenate([dp, dR[:, :, 0], dR[:, :, 1], a[:, ACTION_XHAND]], axis=1)
     assert out.shape == (chunk, ACTION_DIM)
+    return out.astype(np.float32)
+
+
+def force_target_chunk(state: np.ndarray, frames) -> np.ndarray:
+    """Force targets (docs/TAPTIC_FORCE_TARGETS.md): [len(frames), 5] fingertip force magnitude |F| (L2 norm of the
+    SDK x/y/z counts in observation.state 19:34; thumb, index, middle, ring, little) at the given frame indices.
+
+    ``frames`` is an explicit index array (normally t..t+15, the action chunk's frames) so that a caller can clamp or
+    pad it (e.g. repeat the last frame past the end of an episode) with the same rule it uses for the actions.
+    No clamping happens here: every index must lie inside the episode.
+    """
+    idx = np.asarray(frames, dtype=np.int64)
+    if idx.ndim != 1 or len(idx) == 0 or idx.min() < 0 or idx.max() >= len(state):
+        raise IndexError(f"force-target frames {idx.min() if idx.size else None}..{idx.max() if idx.size else None} "
+                         f"outside the episode (length {len(state)})")
+    f = np.asarray(state, dtype=np.float64)[idx][:, STATE_XHAND_FORCE].reshape(len(idx), FORCE_TARGET_DIM, 3)
+    return np.linalg.norm(f, axis=-1).astype(np.float32)
+
+
+def chunk_26d(state: np.ndarray, action: np.ndarray, t: int, chunk: int = ACTION_CHUNK) -> np.ndarray:
+    """[chunk, 26] = the 21-D delta-base chunk anchored at ``t`` + the force targets at the same frames t..t+chunk-1."""
+    out = np.concatenate([chunk_21d(state, action, t, chunk), force_target_chunk(state, np.arange(t, t + chunk))], 1)
+    assert out.shape == (chunk, ACTION_DIM_FORCE)
     return out.astype(np.float32)
 
 

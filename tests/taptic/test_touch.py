@@ -855,3 +855,164 @@ def test_launcher_context_curriculum(tmp_path):
     o = _parse_launcher(L_, {**env, 'VARIANT': 'ours', 'TACTILE_CONTEXT_CURRICULUM': 'linear',
                              'TACTILE_CONTEXT_RISK_WEIGHTED': '1'}, tmp_path)
     assert o['tactile_context_risk_weighted'] == 1 and o['use_risk_tokens'] == 1 and o['risk_stats'].endswith('risk_stats.json')
+
+
+def test_tactile_expert_param_names():
+    """Frozen Tactile expert (post-train, 1 Dec): the Tactile expert's own parameters, not the shared embedders."""
+    import midtrain as trainer
+    yes = ['model.layers.3.mlp_tactile.gate_proj.weight', 'model.layers.0.self_attn.q_proj_tactile.weight',
+           'model.layers.0.input_layernorm_tactile.weight', 'model.norm_tactile.weight',
+           'final_layer_tactile.mlp.fc2.weight', 'risk_embedder_tactile.proj.weight',
+           'tacf6_embedder.mlp.fc1.weight', 'tactile_code_embedder.weight']
+    no = ['model.layers.3.mlp_action.gate_proj.weight', 'model.layers.3.mlp.gate_proj.weight',
+          'final_layer.mlp.fc2.weight', 'x_embedder.mlp.fc1.weight', 't_embedder.mlp.0.weight',
+          'risk_embedder_action.proj.weight', 'visual.blocks.0.attn.qkv.weight']
+    assert all(trainer.tactile_expert_param(n) for n in yes)
+    assert not any(trainer.tactile_expert_param(n) for n in no)
+
+
+def test_frozen_tactile_expert_covers_the_tactile_only_parameters(env):
+    """Every parameter that only the tactile loss trains is in the frozen set; the action loss trains none of them."""
+    import midtrain as trainer
+    ds = _ds(env, tactile_force_tasks=FORCE_TASKS)
+    b, _ = _contact_batch(ds, env)
+    m = _model(env)
+    m.train()
+    out = _losses(trainer, m, b, _args())
+    out['loss_tac'].backward(retain_graph=True)
+    g_tac = {n for n, p in m.named_parameters() if p.grad is not None and p.grad.abs().sum() > 0}
+    m.zero_grad(set_to_none=True)
+    out['loss_act'].backward()
+    g_act = {n for n, p in m.named_parameters() if p.grad is not None and p.grad.abs().sum() > 0}
+    frozen = {n for n, _ in m.named_parameters() if trainer.tactile_expert_param(n)}
+    assert 'final_layer_tactile.mlp.fc2.weight' in frozen and 'tacf6_embedder.mlp.fc1.weight' in frozen
+    assert g_tac - g_act <= frozen, sorted(g_tac - g_act - frozen)
+    assert not (g_act & frozen), sorted(g_act & frozen)
+
+
+def test_launcher_freeze_tactile_expert(tmp_path):
+    """TACTILE_FREEZE_EXPERT=1 adds --freeze_tactile_expert 1 and nothing else; unset / 0 = unchanged; other values
+    are refused."""
+    from test_ours_model import _parse_launcher
+    env = dict(TAPTIC_ROOT=str(tmp_path / 'data'), MODEL_PATH='m', VQVAE_CKPT='vq.pt', OUTPUT_DIR=str(tmp_path / 'o'),
+               RUN_NAME='r', EXPERIMENT_NAME='e', VARIANT='vanilla', RESUME_CHECKPOINT='ck', RESUME_SOURCE='midtrain')
+    L_ = 'scripts/midtrain_taptic_ours.sh'
+    base = _parse_launcher(L_, env, tmp_path)
+    assert base['freeze_tactile_expert'] == 0
+    assert _parse_launcher(L_, {**env, 'TACTILE_FREEZE_EXPERT': '0'}, tmp_path) == base
+    got = _parse_launcher(L_, {**env, 'TACTILE_FREEZE_EXPERT': '1'}, tmp_path)
+    assert got['freeze_tactile_expert'] == 1
+    assert ({k: v for k, v in got.items() if k != 'freeze_tactile_expert'}
+            == {k: v for k, v in base.items() if k != 'freeze_tactile_expert'})
+    bad = subprocess.run(['bash', '-c', 'accelerate() { :; }; export -f accelerate; bash ' + str(REPO / L_)],
+                         env={**os.environ, **env, 'TACTILE_FREEZE_EXPERT': 'x'}, capture_output=True, text=True)
+    assert bad.returncode == 2 and 'TACTILE_FREEZE_EXPERT' in bad.stderr
+
+
+def test_launcher_end_pad(tmp_path):
+    """TAPTIC_END_PAD=1 adds --taptic_end_pad 1 and nothing else; unset / 0 = unchanged; other values refused."""
+    from test_ours_model import _parse_launcher
+    env = dict(TAPTIC_ROOT=str(tmp_path / 'data'), MODEL_PATH='m', VQVAE_CKPT='vq.pt', OUTPUT_DIR=str(tmp_path / 'o'),
+               RUN_NAME='r', EXPERIMENT_NAME='e', VARIANT='vanilla')
+    L_ = 'scripts/midtrain_taptic_ours.sh'
+    base = _parse_launcher(L_, env, tmp_path)
+    assert base['taptic_end_pad'] == 0
+    assert _parse_launcher(L_, {**env, 'TAPTIC_END_PAD': '0'}, tmp_path) == base
+    got = _parse_launcher(L_, {**env, 'TAPTIC_END_PAD': '1'}, tmp_path)
+    assert got['taptic_end_pad'] == 1
+    assert {k: v for k, v in got.items() if k != 'taptic_end_pad'} == {k: v for k, v in base.items() if k != 'taptic_end_pad'}
+    bad = subprocess.run(['bash', '-c', 'accelerate() { :; }; export -f accelerate; bash ' + str(REPO / L_)],
+                         env={**os.environ, **env, 'TAPTIC_END_PAD': 'x'}, capture_output=True, text=True)
+    assert bad.returncode == 2 and 'TAPTIC_END_PAD' in bad.stderr
+
+
+@real
+def test_end_pad_samples_every_frame_and_pads_with_the_last_action(env):
+    """taptic_end_pad=1 (1 Dec): every frame is a sample (no recorder pause in the real part); the samples of the
+    default rule are bit-identical; past the end the action repeats the last recorded action, FLARE frames are the
+    last frame and slot times continue at 100 ms. Default (0) keeps the old rows."""
+    from taptic.actions import chunk_21d
+    kw = dict(use_flare=1, n_flare_steps=8, flare_frame_stride=4)
+    old, new = _ds(env, **kw), _ds(env, taptic_end_pad=1, **kw)
+    assert set(old._rows) < set(new._rows)
+    by_ep = {}
+    for ep, t in new._rows:
+        by_ep.setdefault(ep, []).append(t)
+    for ep, ts in by_ep.items():
+        times = new.source.clocks(ep)
+        if not np.any(np.diff(times[-40:]) > 150_000_000):
+            assert max(ts) == len(times) - 1                      # the last frame is a sample
+        assert all(t + 32 < len(times) for e, t in old._rows if e == ep)
+    i_old = next(i for i, (e, t) in enumerate(old._rows) if e in env.natives)
+    j = new._rows.index(old._rows[i_old])
+    a, b = old[i_old], new[j]
+    assert np.array_equal(a['action_chunk'], b['action_chunk']) and np.array_equal(a['head'], b['head'])
+    assert all(np.array_equal(x, y) for x, y in zip(a['flare_frames'], b['flare_frames']))
+    assert b['meta']['end_pad_slots'] == 0
+    ep = old._rows[i_old][0]
+    L = len(new.source.clocks(ep))
+    k = new._rows.index((ep, L - 1))
+    it = new[k]
+    d, s, act, times, _, _ = new._episode(ep)
+    assert it['meta']['end_pad_slots'] == 15
+    pad = np.concatenate([act, np.repeat(act[-1:], 15, 0)])
+    assert np.allclose(it['action_chunk'], chunk_21d(s, pad, L - 1))
+    assert np.allclose(it['action_chunk'], it['action_chunk'][0:1])          # all 16 targets = the last action
+    last = new._img(ep, 'observation.images.left', L - 1)
+    assert all(np.array_equal(f, last) for f in it['flare_frames'])
+    assert np.all(np.diff(it['meta']['action_timestamps_ns']) == 100_000_000)
+    with pytest.raises(IndexError):
+        old._rows.append((ep, L - 1)); old[len(old._rows) - 1]
+
+
+def test_launcher_keep_pauses(tmp_path):
+    """TAPTIC_KEEP_PAUSES=1 adds --taptic_keep_pauses 1 and nothing else; unset / 0 = unchanged; other values refused."""
+    from test_ours_model import _parse_launcher
+    env = dict(TAPTIC_ROOT=str(tmp_path / 'data'), MODEL_PATH='m', VQVAE_CKPT='vq.pt', OUTPUT_DIR=str(tmp_path / 'o'),
+               RUN_NAME='r', EXPERIMENT_NAME='e', VARIANT='vanilla')
+    L_ = 'scripts/midtrain_taptic_ours.sh'
+    base = _parse_launcher(L_, env, tmp_path)
+    assert base['taptic_keep_pauses'] == 0
+    assert _parse_launcher(L_, {**env, 'TAPTIC_KEEP_PAUSES': '0'}, tmp_path) == base
+    got = _parse_launcher(L_, {**env, 'TAPTIC_KEEP_PAUSES': '1'}, tmp_path)
+    assert got['taptic_keep_pauses'] == 1
+    assert {k: v for k, v in got.items() if k != 'taptic_keep_pauses'} == {k: v for k, v in base.items() if k != 'taptic_keep_pauses'}
+    bad = subprocess.run(['bash', '-c', 'accelerate() { :; }; export -f accelerate; bash ' + str(REPO / L_)],
+                         env={**os.environ, **env, 'TAPTIC_KEEP_PAUSES': 'x'}, capture_output=True, text=True)
+    assert bad.returncode == 2 and 'TAPTIC_KEEP_PAUSES' in bad.stderr
+
+
+@real
+def test_keep_pauses_uses_saved_frames_across_pauses(env):
+    """taptic_keep_pauses=1 (1 Dec): only still frames right after a resume leave the sequence; windows run across
+    pauses with the next kept frames as targets and touch stays valid; an episode without pauses is unchanged."""
+    from taptic.actions import chunk_21d
+    kw = dict(use_flare=1, n_flare_steps=8, flare_frame_stride=4, taptic_end_pad=1)
+    base, new = _ds(env, **kw), _ds(env, taptic_keep_pauses=1, **kw)
+    eps = sorted({e for e, _ in new._rows})
+    paused = [e for e in eps if np.any(np.diff(new.source.clocks(e)) > 150_000_000)]
+    clean = [e for e in eps if e not in paused]
+    if clean:
+        e = clean[0]
+        assert [t for x, t in new._rows if x == e] == [t for x, t in base._rows if x == e]
+        i = new._rows.index((e, [t for x, t in new._rows if x == e][3]))
+        a, b = base[base._rows.index(new._rows[i])], new[i]
+        assert np.array_equal(a['action_chunk'], b['action_chunk']) and np.array_equal(a['tactile_f6'], b['tactile_f6'])
+    if not paused:
+        pytest.skip('no episode with a teleoperation pause in the test selection')
+    e = paused[0]
+    times = new.source.clocks(e); K = new._keep[e]
+    gaps = np.flatnonzero(np.diff(times) > 150_000_000)
+    d = new.source.frames(e); s = np.stack(d['observation.state']); act = np.stack(d.action)
+    for f in np.setdiff1d(np.arange(len(times)), K):              # every dropped frame: still, right after a resume
+        assert any(g + 2 <= f <= g + 11 for g in gaps)
+        assert np.linalg.norm(s[f, 34:37] - s[f - 1, 34:37]) < 1e-3
+    assert len([t for x, t in new._rows if x == e]) == len(K) > len([t for x, t in base._rows if x == e])
+    g = gaps[0]
+    t = int(max(f for f in K if f <= g))                           # the last kept frame before the first pause
+    j = new._pos[e][t]
+    it = new[new._rows.index((e, t))]
+    want = K[np.minimum(np.arange(j, j + 16), len(K) - 1)]
+    a_w = np.concatenate([act[:t], act[want]])
+    assert np.allclose(it['action_chunk'], chunk_21d(s, a_w, t))
+    assert it['meta']['fast_tick_aligned'] and np.all(np.diff(it['meta']['action_timestamps_ns']) > 0)
