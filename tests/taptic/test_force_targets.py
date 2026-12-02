@@ -355,6 +355,84 @@ def test_reference_force_loop():
     assert np.allclose(target_at(F, slots, 0), 0) and np.allclose(target_at(F, slots, 10 ** 12), 15)
 
 
+def _old_loop(off, tgt, meas, dt, cfg):
+    """The 1 Dec loop formula, kept here to check that the 2 Dec defaults do not change it."""
+    tgt = np.maximum(np.minimum(tgt, cfg.target_cap) if cfg.target_cap is not None else tgt, 0.)
+    active = meas > cfg.contact
+    want = np.clip(np.where(active, off + np.asarray(cfg.gain) * (tgt - meas) * dt, 0.), -cfg.max_offset, cfg.max_offset)
+    return off + np.clip(want - off, -cfg.max_rate * dt, cfg.max_rate * dt)
+
+
+def test_force_loop_new_options_defaults_unchanged_and_behaviour():
+    from taptic.force_targets import ForceLoopConfig, force_loop_step
+    rng = np.random.default_rng(0)
+    cfg = ForceLoopConfig(gain=(1e-2, 2e-2, 3e-3, 0., 5e-3), max_offset=.05, max_rate=.5, target_cap=(20,) * 5)
+    off = np.zeros(5)
+    for _ in range(300):                                                    # defaults: identical to the 1 Dec loop
+        tgt, meas = rng.uniform(0, 40, 5), rng.uniform(0, 30, 5)
+        new, info = force_loop_step(off, tgt, meas, .013, cfg)
+        assert np.allclose(new, _old_loop(off, tgt, meas, .013, cfg)) and not info['safety']
+        off = new
+    base = dict(gain=(1e-2,) * 5, max_offset=.05, max_rate=.5)
+    meas, tgt = np.full(5, 10.), np.array([10.5, 13., 7., 10., 30.])
+    o, _ = force_loop_step(np.zeros(5), tgt, meas, .01, ForceLoopConfig(**base, deadband=1.))
+    assert np.allclose(o, [0., 2e-4, -2e-4, 0., 1.9e-3])                    # |err| - 1 count, sign kept
+    o, i = force_loop_step(np.zeros(5), tgt, meas, .01, ForceLoopConfig(**base, enabled=(True, False, True, True, True)))
+    assert o[1] == 0 and not i['active'][1] and i['active'][0]
+    o, _ = force_loop_step(np.full(5, .02), meas, meas, .01, ForceLoopConfig(**base, leak=2.))
+    assert np.allclose(o, .02 * (1 - .02))                                  # zero error: decays at the leak rate
+    o, i = force_loop_step(np.full(5, .02), tgt, np.array([10, 10, 10, 10, 60.]), .01,
+                           ForceLoopConfig(**base, safety_force=50.))
+    assert i['safety'] and not i['active'].any() and np.allclose(o, .02 - .005)   # back towards 0, rate-limited
+    o, i = force_loop_step(np.full(5, .05), np.full(5, 30.), meas, .01, ForceLoopConfig(**base))
+    assert i['at_limit'].all()
+
+
+def test_force_loop_class_log_and_tuning_helpers(tmp_path):
+    from taptic.force_targets import (ForceLoop, ForceLoopConfig, simulate_loop, stiffness_from_step, suggest_gain,
+                                      summarize_log)
+    loop = ForceLoop(ForceLoopConfig(gain=(1e-2,) * 5, max_offset=.05, max_rate=.5))
+    q = np.linspace(0, 1, 12)
+    out, info = loop.step(0, np.full((5, 3), 10.), q)                      # no plan yet: the policy's commands
+    assert info is None and np.array_equal(out, q)
+    with pytest.raises(ValueError):
+        loop.set_plan({'force_targets': None, 'slot_ns': np.arange(16)})
+    slots = 10 ** 9 + 100_000_000 * np.arange(16)
+    loop.set_plan({'force_targets': np.full((16, 5), 20.), 'slot_ns': slots})
+    f = np.zeros((5, 3)); f[:, 2] = 10.                                    # |F| = 10 per finger
+    t = 10 ** 9
+    for _ in range(10):
+        t += 13_000_000
+        out, info = loop.step(t, f, q)
+    assert (loop.offset > 0).all() and np.allclose(out[[1, 2]], q[[1, 2]] + loop.offset[0])
+    before = loop.offset.copy()
+    out, info = loop.step(t + 5 * 10 ** 9, f, q)                            # 5 s gap: dt clipped to max_dt (0.05 s)
+    assert np.allclose(loop.offset - before, np.minimum(1e-2 * 10 * .05, .5 * .05))
+    loop.save_log(tmp_path / 'trial.npz')
+    z = np.load(tmp_path / 'trial.npz')
+    assert z['f_star'].shape == (11, 5) and np.allclose(z['f'], 10.) and z['gain'].shape == (5,)
+    s = summarize_log(loop.log)
+    assert np.allclose(s['mean_abs_error'], 10.) and s['contact_ticks'] == [11] * 5
+    loop.reset()
+    assert loop.plan is None and not loop.log['t_ns'] and not loop.offset.any()
+    S = stiffness_from_step(np.radians(2.), [4, 4, 4, 4, 4], [8, 6, 5, 4.5, 4.2])
+    assert np.allclose(S, np.array([4, 2, 1, .5, .2]) / np.radians(2.))
+    with pytest.raises(ValueError):
+        stiffness_from_step(0., [0] * 5, [1] * 5)
+    assert np.allclose(suggest_gain([100., 50.], tau=.5), [.02, .04])
+    # a gain for tau = 0.5 s with 40 ms latency: first-order step, 90% at ~2.3 tau, no oscillation
+    _, F, _, r = simulate_loop(100., float(suggest_gain(100., .5)), latency_s=.04, f_target=8., f_start=4.,
+                               cfg=ForceLoopConfig(max_offset=1., max_rate=10.))
+    assert .9 < r['t90_s'] < 1.6 and not r['oscillating'] and r['overshoot'] < .5
+    # 30x that gain with the same latency rings
+    _, _, _, r2 = simulate_loop(100., 30 * float(suggest_gain(100., .5)), latency_s=.04, f_target=8., f_start=4.,
+                                cfg=ForceLoopConfig(max_offset=1., max_rate=10.))
+    assert r2['oscillating'] or r2['overshoot'] > 1.
+    # offset limit too small for a soft finger: the target is never reached
+    _, _, _, r3 = simulate_loop(30., float(suggest_gain(30., .5)), f_target=10., f_start=4.)
+    assert np.isnan(r3['t90_s']) and abs(r3['offset_at_end_deg'] - 5.) < 1e-6
+
+
 # ── real data: dataset and one trainer step with force targets ─────────────
 
 def _ds(env, force=True, stats=None, **kw):

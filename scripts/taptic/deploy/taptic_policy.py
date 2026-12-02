@@ -46,6 +46,8 @@ Output:
                             off, info = force_loop_step(off, f_star, measured, dt, cfg)
                             q_cmd = apply_force_offsets(q_policy, off, cfg)                     # 12 XHand joints
                         With the loop off the policy runs exactly as a position-only policy (clean A/B).
+                        Ready-made loop with state, timing guards and logging: taptic.force_targets.ForceLoop;
+                        setup and tuning guide: docs/TAPTIC_FORCE_LOOP.md.
 
 Command line:
   selftest         run the recorded inputs of a self-test file through this installation and compare with the
