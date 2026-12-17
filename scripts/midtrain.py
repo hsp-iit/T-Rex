@@ -1649,6 +1649,7 @@ def save_checkpoint(model, processor, accelerator, args, epoch, global_step, sta
                     "taptic_force_targets": int(getattr(args, "taptic_force_targets", 0) or 0),
                     "taptic_no_wrist": int(getattr(args, "taptic_no_wrist", 0) or 0),
                     "taptic_no_touch": int(getattr(args, "taptic_no_touch", 0) or 0),
+                    "taptic_sample_mask": str(getattr(args, "taptic_sample_mask", "") or ""),
                     "vision_degrade": {k: getattr(args, k, None) for k in (
                         "vision_degrade", "vision_degrade_start", "vision_degrade_floor", "vision_degrade_ramp_end",
                         "vision_degrade_other", "vision_degrade_cam_prob")},
@@ -2064,7 +2065,11 @@ def train(args):
         from qwen_vla.lerobot_dataset import TRexLeRobotDataset
         dataset = TRexLeRobotDataset(args, processor, accelerator)
     elif args.data_format == "taptic":
-        from qwen_vla.taptic_dataset import TRexTapticDataset
+        if getattr(args, "taptic_sample_mask", ""):
+            # 16 Dec (deliberate card): separate class, training samples minus the masked frames
+            from qwen_vla.taptic_sample_mask import SampleMaskTapticDataset as TRexTapticDataset
+        else:
+            from qwen_vla.taptic_dataset import TRexTapticDataset
         dataset = TRexTapticDataset(args, processor, accelerator)
     else:
         dataset = MidtrainTacFlareDataset(args, processor, accelerator)
@@ -2631,6 +2636,11 @@ if __name__ == "__main__":
                              "the zeros of missing touch in every sample, train and validation (= tactile dropout always "
                              "on); the offline evaluation and the robot wrapper read the flag from training_args.json "
                              "and do the same. Loss masks and contact / event weights unchanged. 0 = touch input on.")
+    parser.add_argument("--taptic_sample_mask", type=str, default="",
+                        help="(USER 16 Dec, deliberate card) mask file (qwen_vla/taptic_sample_mask.py): training "
+                             "samples whose current frame lies in a listed span are dropped (the approach to a planned "
+                             "mistake). Uses the separate SampleMaskTapticDataset class; validation never masked. "
+                             "Empty (default) = the base loader, unchanged.")
     parser.add_argument("--taptic_keep_pauses", type=int, default=0,
                         help="1 (USER 1 Dec): use the saved frames as they are across teleoperation pauses (capture-"
                              "clock jumps > 150 ms), dropping the still frames right after each resume; touch still read "

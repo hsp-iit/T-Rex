@@ -143,6 +143,13 @@ case "${TAPTIC_KEEP_PAUSES}" in
   1) TOUCH_ARGS+=(--taptic_keep_pauses 1) ;;
   *) echo "TAPTIC_KEEP_PAUSES must be 0 or 1" >&2; exit 2 ;;
 esac
+# Training-sample mask (USER 16 Dec, deliberate card): TAPTIC_SAMPLE_MASK=<file> drops the masked training samples
+# (qwen_vla/taptic_sample_mask.py, separate dataset class). Empty = no flag passed.
+TAPTIC_SAMPLE_MASK=${TAPTIC_SAMPLE_MASK:-}
+if [[ -n "${TAPTIC_SAMPLE_MASK}" ]]; then
+  [[ -f "${TAPTIC_SAMPLE_MASK}" ]] || { echo "TAPTIC_SAMPLE_MASK: no such file ${TAPTIC_SAMPLE_MASK}" >&2; exit 2; }
+  TOUCH_ARGS+=(--taptic_sample_mask "${TAPTIC_SAMPLE_MASK}")
+fi
 # Vision degradation at contact (USER 2 Dec, taptic/vision_degrade.py): VISION_DEGRADE=contact corrupts the camera images
 # the whole model sees, mostly around contact, start -> floor (kept to the end). none = no flag passed.
 VISION_DEGRADE=${VISION_DEGRADE:-none}
